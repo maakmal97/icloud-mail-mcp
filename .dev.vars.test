@@ -1,0 +1,8 @@
+PUBLIC_URL=http://localhost:8787
+ALLOWED_REDIRECT_HOSTS=localhost,claude.ai,claude.com
+IMAP_HOST=127.0.0.1
+IMAP_PORT=1143
+IMAP_TLS=off
+ICLOUD_EMAIL=test@example.com
+ICLOUD_APP_PASSWORD=test-app-password
+ACCESS_PASSWORD=correct horse battery staple

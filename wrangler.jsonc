@@ -1,0 +1,20 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "icloud-mail-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-19",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  "kv_namespaces": [
+    { "binding": "OAUTH_KV", "id": "0194fcb3acd44a778541b1de9a2d5721" }
+  ],
+  "vars": {
+    // The Worker's own address, with no trailing slash.
+    "PUBLIC_URL": "https://icloud-mail-mcp.qyts8mh72kyg.workers.dev",
+    // Only these hosts may receive access (Claude's connector callback).
+    "ALLOWED_REDIRECT_HOSTS": "claude.ai,claude.com"
+  }
+  // Secrets (never in this file): ICLOUD_EMAIL, ICLOUD_APP_PASSWORD, ACCESS_PASSWORD
+}
