@@ -36,6 +36,13 @@ A small remote MCP server on Cloudflare Workers that lets Claude list, search an
 | `ICLOUD_APP_PASSWORD` | secret | an app-specific password from account.apple.com |
 | `ACCESS_PASSWORD` | secret | a long passphrase you make up; you type it once when connecting |
 
+## Deploy from the Cloudflare dashboard (no computer needed)
+
+1. Workers & Pages > Create > Import a repository.
+2. Connect GitHub if asked, and give Cloudflare access to `icloud-mail-mcp`.
+3. Project name `icloud-mail-mcp` (it must match `wrangler.jsonc`), deploy command `npx wrangler deploy`, then Deploy.
+4. Add the three secrets below under Settings > Variables and Secrets.
+
 ## Deploy with Wrangler (from your own computer)
 
 ```sh
