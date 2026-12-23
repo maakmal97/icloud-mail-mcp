@@ -78,8 +78,12 @@ const post = (pass, decision = "approve") =>
 r = await post("wrong passphrase");
 check("wrong passphrase is refused", r.status === 401);
 r = await post(PASSPHRASE);
-const loc = r.headers.get("location") || "";
-check("right passphrase redirects with a code", r.status === 302 && loc.startsWith(REDIRECT) && loc.includes("code="), loc.slice(0, 60));
+// The way back is a page, not a 302: Chrome blocks a cross-site redirect after a form post
+// when the form's CSP says form-action 'self'.
+const back = await r.text();
+const loc = (/<a href="([^"]+)"/.exec(back)?.[1] || "").replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n)));
+check("the way back to Claude is not a form redirect", r.status === 200 && !r.headers.get("location") && back.includes('http-equiv="refresh"'));
+check("right passphrase returns a code", loc.startsWith(REDIRECT) && loc.includes("code="), loc.slice(0, 60));
 const code = new URL(loc).searchParams.get("code");
 
 // 4. Token exchange
