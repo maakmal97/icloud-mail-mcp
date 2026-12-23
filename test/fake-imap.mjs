@@ -2,6 +2,7 @@
 // logs every command so tests can assert nothing writes.
 import net from "node:net";
 import fs from "node:fs";
+import { richMessage } from "./fixtures.mjs";
 
 const PORT = Number(process.env.FAKE_IMAP_PORT || 1143);
 const LOG = process.env.FAKE_IMAP_LOG || "/tmp/fake-imap.log";
@@ -47,6 +48,17 @@ Content-Transfer-Encoding: base64
 
 JVBERi0xLjQKJcfsj6IK
 --b1--
+`) },
+  ],
+  // Deleted in the opposite order to their dates: the newest message has the lower uid.
+  "Deleted Messages": [
+    { uid: 8, flags: "", date: "19-Dec-2026 08:00:00 +0800", raw: crlf(richMessage) },
+    { uid: 9, flags: "", date: "03-Nov-2026 08:00:00 +0800", raw: crlf(`From: Trip Stays <noreply@trip.example>
+To: test@example.com
+Subject: Older trip mail
+Date: Tue, 03 Nov 2026 08:00:00 +0800
+
+Old.
 `) },
   ],
   "R&AOk-sum&AOk-": [
@@ -128,7 +140,7 @@ const server = net.createServer((sock) => {
     if (upper.startsWith("EXAMINE")) {
       const name = rest.slice(8).replace(/^"|"$/g, "");
       const box = name.toUpperCase() === "INBOX" ? "INBOX" : name;
-      selected = MESSAGES[box] ?? (box === "Deleted Messages" ? [] : null);
+      selected = MESSAGES[box] ?? null;
       if (!selected) return no("Mailbox does not exist");
       sock.write(`* ${selected.length} EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n`);
       return ok("[READ-ONLY] EXAMINE completed");

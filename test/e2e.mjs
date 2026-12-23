@@ -118,7 +118,7 @@ let res = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities:
 check("initialize", res.status === 200 && !!res.body?.result?.serverInfo, JSON.stringify(res.body?.result?.serverInfo ?? res.raw ?? res.body).slice(0, 120));
 res = await rpc("tools/list", {});
 const names = res.body?.result?.tools?.map((t) => t.name) ?? [];
-check("tools/list has the 4 read-only tools", ["list_mailboxes", "list_recent", "search_messages", "read_message"].every((n) => names.includes(n)), names.join(","));
+check("tools/list has the 5 read-only tools", ["list_mailboxes", "list_recent", "search_messages", "read_message", "read_attachment"].every((n) => names.includes(n)), names.join(","));
 check("every tool is marked read-only", (res.body?.result?.tools ?? []).every((t) => t.annotations?.readOnlyHint === true));
 
 res = await rpc("tools/call", { name: "list_mailboxes", arguments: {} });
@@ -131,11 +131,11 @@ check("list_recent returns newest 2, newest first", recent.length === 2 && recen
 check("encoded-word subject and sender decoded", recent[1].subject === "Café receipt" && recent[1].from.startsWith("Café Barista"), `${recent[1].subject} / ${recent[1].from}`);
 
 res = await rpc("tools/call", { name: "search_messages", arguments: { from: "majestic" } });
-const hits = toolJson(res);
+const hits = toolJson(res).messages;
 check("search by sender", hits.length === 1 && hits[0].uid === 101 && hits[0].unread === false);
 
 res = await rpc("tools/call", { name: "search_messages", arguments: { mailbox: "*", subject: "cv" } });
-const allHits = toolJson(res);
+const allHits = toolJson(res).messages;
 check("search across every mailbox", allHits.length === 1 && allHits[0].mailbox === "Résumé", JSON.stringify(allHits.map((h) => [h.mailbox, h.uid])));
 
 res = await rpc("tools/call", { name: "search_messages", arguments: { subject: "Café" } });
@@ -148,6 +148,43 @@ check("read_message converts HTML to text", html2.body_format === "html-converte
 res = await rpc("tools/call", { name: "read_message", arguments: { uid: 105 } });
 const att = toolJson(res);
 check("read_message lists attachment names only", att.attachments.length === 1 && att.attachments[0].filename === "statement.pdf" && att.body.includes("Statement attached"), JSON.stringify(att.attachments));
+
+// Whole emails: paging, embedded booking data, hidden characters, long links, every attachment type
+const call = async (name, args) => (await rpc("tools/call", { name, arguments: args })).body.result;
+const parsed = (result) => JSON.parse(result.content[0].text);
+const trash = { mailbox: "Deleted Messages" };
+let page1 = parsed(await call("search_messages", { ...trash, from: "trip", limit: 1 }));
+check("newest by date comes first, whatever order it was deleted in", page1.total_matches === 2 && page1.messages[0].uid === 8 && page1.next_offset === 1);
+page1 = parsed(await call("search_messages", { ...trash, from: "trip", limit: 1, offset: 1 }));
+check("search pages on to the last match", page1.messages[0].uid === 9 && page1.next_offset === null);
+
+const rich = parsed(await call("read_message", { ...trash, uid: 8 }));
+check("a stub text part is passed over for the full HTML", rich.body_format === "html-converted" && rich.body.endsWith("THE END") && rich.next_offset === null);
+check("hidden characters, comments and long links are cleaned", rich.body.includes("Booking No. 1433816") && !rich.body.includes("office only") && rich.body.includes("https://links.hotel.example/…") && rich.body.includes("[image: Paid RM 920.67]"));
+check("embedded booking data is returned", rich.structured_data?.[0]?.reservationNumber === "1433");
+let joined = "";
+for (let at = 0; at !== null; ) {
+  const p = parsed(await call("read_message", { ...trash, uid: 8, max_chars: 500, offset: at }));
+  joined += p.body;
+  at = p.next_offset;
+}
+check("pages of a long body join into the whole", joined === rich.body);
+const full = parsed(await call("read_message", { ...trash, uid: 8, full_links: true }));
+check("full links on request", full.body.includes("x".repeat(300)));
+
+const file = (index, extra = {}) => call("read_attachment", { ...trash, uid: 8, index, ...extra });
+check("attachments carry index and kind", rich.attachments.map((a) => a.kind).join() === "pdf,pdf,word,excel,image" && rich.attachments[4].inline === true, rich.attachments.map((a) => a.kind).join());
+const receipt = parsed(await file(0));
+check("PDF text, every page", receipt.pages === 2 && receipt.text.includes("Receipt total RM 920.67") && receipt.text.includes("Page two terms"), JSON.stringify(receipt.text ?? receipt));
+const scan = parsed(await file(1));
+check("a PDF with no text says so", scan.text === "" && /scan/.test(scan.note));
+check("Word text", parsed(await file(2)).text === "Deposit & refund letter\nMYR 200 returned");
+check("Excel cells", parsed(await file(3)).text.includes("A2: 1201 | B2: 458.5"));
+const pic = await file(4);
+check("pictures come back as pictures", pic.content[1]?.type === "image" && pic.content[1].mimeType === "image/png");
+const original = await file(0, { as: "file" });
+check("original file on request", Buffer.from(original.content[1].resource.blob, "base64").toString("latin1").startsWith("%PDF-1.4"));
+check("missing attachment gives a clean error", (await file(9)).isError === true);
 
 res = await rpc("tools/call", { name: "read_message", arguments: { uid: 999 } });
 check("missing uid gives a clean error", res.body.result.isError === true);

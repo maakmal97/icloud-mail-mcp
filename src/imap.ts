@@ -175,9 +175,20 @@ export class ImapClient {
   }
 
   private async readBytes(n: number): Promise<Uint8Array> {
-    while (this.buf.byteLength < n) await this.fill();
-    const out = this.buf.slice(0, n);
-    this.buf = this.buf.slice(n);
+    // Filled in place: growing one buffer per network chunk would copy a large message over and over.
+    const out = new Uint8Array(n);
+    let have = Math.min(n, this.buf.byteLength);
+    out.set(this.buf.subarray(0, have));
+    this.buf = this.buf.slice(have);
+    while (have < n) {
+      const { value, done } = await this.reader.read();
+      if (done) throw new ImapError("IMAP connection closed by server");
+      if (!value) continue;
+      const take = Math.min(n - have, value.byteLength);
+      out.set(value.subarray(0, take), have);
+      have += take;
+      if (take < value.byteLength) this.buf = value.slice(take);
+    }
     return out;
   }
 
