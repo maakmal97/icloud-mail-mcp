@@ -1,7 +1,7 @@
 // High-level, read-only mail operations on top of the IMAP client.
 import PostalMime, { type Email } from "postal-mime";
 import { ImapClient, ImapError, type ImapValue, type Transport, astring, asText } from "./imap";
-import { type AttachmentKind, kindOf } from "./attachments";
+import { type AttachmentKind, attachmentText, kindOf } from "./attachments";
 import { htmlToText, pageOf, shortenLinks, structuredData, tidy } from "./text";
 import { decodeMailbox, encodeMailbox } from "./utf7";
 
@@ -50,6 +50,10 @@ export interface AttachmentInfo {
   kind: AttachmentKind;
   /** True for pictures shown inside the message, such as logos. */
   inline: boolean;
+  /** The document's text, when read along with the message. */
+  text?: string;
+  text_truncated?: boolean;
+  note?: string;
 }
 
 export interface ReadOptions {
@@ -57,6 +61,7 @@ export interface ReadOptions {
   maxChars: number;
   format: "auto" | "text" | "html_text" | "html";
   fullLinks: boolean;
+  attachmentText: boolean;
 }
 
 export interface AttachmentContent extends AttachmentInfo {
@@ -89,6 +94,10 @@ const MAX_FETCH_BYTES = 30 * 1024 * 1024;
 /** Most matches per folder whose dates are compared to find the newest. */
 const MAX_DATED = 3000;
 const FETCH_CHUNK = 400;
+/** Attachment text returned along with a message; read_attachment pages through the rest. */
+const MAX_TEXT_PER_FILE = 15_000;
+const MAX_TEXT_ALL_FILES = 45_000;
+const READABLE: AttachmentKind[] = ["pdf", "word", "excel", "powerpoint", "html", "email", "text"];
 const ALL_MAILBOXES = "*";
 
 /** Opens a session, runs `fn`, and always logs out. */
@@ -274,7 +283,7 @@ export class MailSession {
       next_offset,
       message_truncated: truncated,
       ...(data.length ? { structured_data: data } : {}),
-      attachments: attachmentsOf(email).map(({ bytes: _bytes, ...info }) => info),
+      attachments: await describeAttachments(attachmentsOf(email), opts.attachmentText && opts.offset === 0),
     };
   }
 
@@ -415,6 +424,28 @@ function attachmentsOf(email: Email): AttachmentContent[] {
       bytes,
     };
   });
+}
+
+async function describeAttachments(files: AttachmentContent[], withText: boolean): Promise<AttachmentInfo[]> {
+  const out: AttachmentInfo[] = [];
+  let left = MAX_TEXT_ALL_FILES;
+  for (const { bytes, ...info } of files) {
+    if (withText && READABLE.includes(info.kind)) {
+      try {
+        const { text, note } = await attachmentText(info.kind, bytes);
+        const shown = text.slice(0, Math.min(left, MAX_TEXT_PER_FILE));
+        left -= shown.length;
+        info.text = shown;
+        info.text_truncated = shown.length < text.length;
+        if (note) info.note = note;
+      } catch (err) {
+        // One unreadable file must not hide the message or the other files.
+        info.note = err instanceof Error ? err.message : String(err);
+      }
+    }
+    out.push(info);
+  }
+  return out;
 }
 
 function bodyOf(email: Email, opts: ReadOptions): { text: string; format: MessageDetail["body_format"] } {

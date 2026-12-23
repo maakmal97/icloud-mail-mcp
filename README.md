@@ -9,7 +9,7 @@ A small remote MCP server on Cloudflare Workers that lets Claude list, search an
 | `list_mailboxes` | Folders, with Trash, Junk, Sent and Archive marked |
 | `list_recent` | Newest messages in one folder (default Inbox) |
 | `search_messages` | Sender, recipient, subject, text, date range, unread; `mailbox: "*"` searches every folder; `offset` pages through every match |
-| `read_message` | Headers, the whole body as text (`offset` reads on), booking details embedded for mail apps, the attachment list |
+| `read_message` | Headers, the whole body as text (`offset` reads on), booking details embedded for mail apps, and the text of attached documents |
 | `read_attachment` | Text of PDF, Word, Excel, PowerPoint, calendar, HTML, text and forwarded mail; pictures as pictures; any original file up to 10 MB |
 
 ## How it stays read-only
