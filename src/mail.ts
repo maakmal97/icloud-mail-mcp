@@ -1,6 +1,8 @@
 // High-level, read-only mail operations on top of the IMAP client.
-import PostalMime from "postal-mime";
+import PostalMime, { type Email } from "postal-mime";
 import { ImapClient, ImapError, type ImapValue, type Transport, astring, asText } from "./imap";
+import { type AttachmentKind, kindOf } from "./attachments";
+import { htmlToText, pageOf, shortenLinks, structuredData, tidy } from "./text";
 import { decodeMailbox, encodeMailbox } from "./utf7";
 
 export interface MailConfig {
@@ -31,10 +33,40 @@ export interface MessageDetail extends MessageSummary {
   reply_to: string;
   message_id: string | null;
   body: string;
-  body_format: "text" | "html-converted" | "none";
-  body_truncated: boolean;
+  body_format: "text" | "html-converted" | "html" | "none";
+  body_total_chars: number;
+  /** Pass as `offset` to read on, or null when the whole body has been returned. */
+  next_offset: number | null;
   message_truncated: boolean;
-  attachments: { filename: string | null; mime_type: string; size_bytes: number }[];
+  structured_data?: unknown[];
+  attachments: AttachmentInfo[];
+}
+
+export interface AttachmentInfo {
+  index: number;
+  filename: string | null;
+  mime_type: string;
+  size_bytes: number;
+  kind: AttachmentKind;
+  /** True for pictures shown inside the message, such as logos. */
+  inline: boolean;
+}
+
+export interface ReadOptions {
+  offset: number;
+  maxChars: number;
+  format: "auto" | "text" | "html_text" | "html";
+  fullLinks: boolean;
+}
+
+export interface AttachmentContent extends AttachmentInfo {
+  bytes: Uint8Array;
+}
+
+export interface SearchResult {
+  total_matches: number;
+  next_offset: number | null;
+  messages: MessageSummary[];
 }
 
 export interface SearchCriteria {
@@ -47,18 +79,23 @@ export interface SearchCriteria {
   before?: string; // YYYY-MM-DD
   unread_only?: boolean;
   limit?: number;
+  offset?: number;
 }
 
 const SUMMARY_ITEMS =
   "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)])";
-const MAX_FETCH_BYTES = 8 * 1024 * 1024;
+// iCloud Mail accepts messages up to 20 MB; attachments grow by a third when encoded.
+const MAX_FETCH_BYTES = 30 * 1024 * 1024;
+/** Most matches per folder whose dates are compared to find the newest. */
+const MAX_DATED = 3000;
+const FETCH_CHUNK = 400;
 const ALL_MAILBOXES = "*";
 
 /** Opens a session, runs `fn`, and always logs out. */
 export async function withMail<T>(cfg: MailConfig, fn: (s: MailSession) => Promise<T>): Promise<T> {
   const client = new ImapClient(cfg.connect());
   const session = new MailSession(client);
-  const timeoutMs = cfg.timeoutMs ?? 25_000;
+  const timeoutMs = cfg.timeoutMs ?? 60_000;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
@@ -117,16 +154,18 @@ export class MailSession {
     return 0;
   }
 
-  async listRecent(mailbox: string, limit: number): Promise<MessageSummary[]> {
+  async listRecent(mailbox: string, limit: number, offset = 0): Promise<MessageSummary[]> {
     const exists = await this.examine(mailbox);
-    if (exists === 0) return [];
-    const from = Math.max(1, exists - limit + 1);
-    const rows = await this.client.command([`FETCH ${from}:${exists} ${SUMMARY_ITEMS}`], "FETCH");
+    const last = exists - offset;
+    if (last < 1) return [];
+    const from = Math.max(1, last - limit + 1);
+    const rows = await this.client.command([`FETCH ${from}:${last} ${SUMMARY_ITEMS}`], "FETCH");
     return sortNewest(await this.parseSummaries(rows, mailbox));
   }
 
-  async search(c: SearchCriteria): Promise<MessageSummary[]> {
-    const limit = clamp(c.limit ?? 20, 1, 50);
+  async search(c: SearchCriteria): Promise<SearchResult> {
+    const limit = clamp(c.limit ?? 20, 1, 200);
+    const offset = Math.max(0, Math.floor(c.offset ?? 0));
     const mailbox = c.mailbox ?? "INBOX";
     const mailboxes =
       mailbox === ALL_MAILBOXES ? (await this.listMailboxes()).map((m) => m.name) : [mailbox];
@@ -144,7 +183,11 @@ export class MailSession {
     const needsUtf8 = parts.some((p) => p instanceof Uint8Array);
     const head = needsUtf8 ? "UID SEARCH CHARSET UTF-8" : "UID SEARCH";
 
-    const results: MessageSummary[] = [];
+    // First find every match and its date, then fetch headers only for the page asked for.
+    // Message numbers follow the order of arrival in a folder, so in Deleted Messages the
+    // highest number is the last one deleted, not the newest message.
+    let total = 0;
+    const found: { box: string; uid: number; time: number }[] = [];
     for (const box of mailboxes) {
       await this.examine(box);
       const rows = await this.client.command([head, ...parts], "UID SEARCH");
@@ -156,19 +199,38 @@ export class MailSession {
           if (Number.isInteger(n) && n > 0) uids.push(n);
         }
       }
-      // Higher UIDs arrived later; keep the newest `limit` per mailbox.
-      const pick = uids.sort((a, b) => b - a).slice(0, limit);
-      if (!pick.length) continue;
-      const fetched = await this.client.command(
-        [`UID FETCH ${pick.join(",")} ${SUMMARY_ITEMS}`],
-        "UID FETCH",
-      );
-      results.push(...(await this.parseSummaries(fetched, box)));
+      total += uids.length;
+      const dated = uids.sort((a, b) => b - a).slice(0, MAX_DATED);
+      for (let i = 0; i < dated.length; i += FETCH_CHUNK) {
+        const set = dated.slice(i, i + FETCH_CHUNK).join(",");
+        const fetched = await this.client.command([`UID FETCH ${set} (UID INTERNALDATE)`], "UID FETCH");
+        for (const r of fetched) {
+          const m = fetchMap(r);
+          const uid = Number(asText(m?.get("UID")));
+          if (uid) found.push({ box, uid, time: Date.parse(internalDate(m?.get("INTERNALDATE")) ?? "") || 0 });
+        }
+      }
     }
-    return sortNewest(results).slice(0, limit);
+    found.sort((a, b) => b.time - a.time || b.uid - a.uid);
+    const wanted = found.slice(offset, offset + limit);
+
+    const messages: MessageSummary[] = [];
+    for (const box of new Set(wanted.map((f) => f.box))) {
+      if (this.current !== box) await this.examine(box);
+      const uids = wanted.filter((f) => f.box === box).map((f) => f.uid);
+      const fetched = await this.client.command([`UID FETCH ${uids.join(",")} ${SUMMARY_ITEMS}`], "UID FETCH");
+      messages.push(...(await this.parseSummaries(fetched, box)));
+    }
+    const end = offset + wanted.length;
+    return {
+      total_matches: total,
+      next_offset: end < found.length && wanted.length ? end : null,
+      messages: sortNewest(messages),
+    };
   }
 
-  async read(mailbox: string, uid: number, maxChars: number): Promise<MessageDetail | null> {
+  /** Fetches and parses one whole message, without marking it as read. */
+  private async load(mailbox: string, uid: number) {
     await this.examine(mailbox);
     const sizeRows = await this.client.command(
       [`UID FETCH ${uid} (UID FLAGS INTERNALDATE RFC822.SIZE)`],
@@ -177,25 +239,22 @@ export class MailSession {
     const meta = sizeRows.map(fetchMap).find((m) => m && Number(asText(m.get("UID"))) === uid);
     if (!meta) return null;
     const size = Number(asText(meta.get("RFC822.SIZE"))) || 0;
-    const truncatedFetch = size > MAX_FETCH_BYTES;
-    const item = truncatedFetch ? `BODY.PEEK[]<0.${MAX_FETCH_BYTES}>` : "BODY.PEEK[]";
+    const truncated = size > MAX_FETCH_BYTES;
+    const item = truncated ? `BODY.PEEK[]<0.${MAX_FETCH_BYTES}>` : "BODY.PEEK[]";
     const bodyRows = await this.client.command([`UID FETCH ${uid} (UID ${item})`], "UID FETCH");
     const map = bodyRows.map(fetchMap).find((m) => m && Number(asText(m.get("UID"))) === uid);
     const raw = map ? findBody(map) : null;
     if (!raw) return null;
+    return { meta, size, truncated, email: await PostalMime.parse(raw) };
+  }
 
-    const email = await PostalMime.parse(raw);
-    let body = "";
-    let body_format: MessageDetail["body_format"] = "none";
-    if (email.text && email.text.trim()) {
-      body = email.text;
-      body_format = "text";
-    } else if (email.html) {
-      body = htmlToText(email.html);
-      body_format = "html-converted";
-    }
-    const body_truncated = body.length > maxChars;
-    if (body_truncated) body = body.slice(0, maxChars);
+  async read(mailbox: string, uid: number, opts: ReadOptions): Promise<MessageDetail | null> {
+    const loaded = await this.load(mailbox, uid);
+    if (!loaded) return null;
+    const { meta, size, truncated, email } = loaded;
+    const { text, format } = bodyOf(email, opts);
+    const { part, total_chars, next_offset } = pageOf(text, opts.offset, opts.maxChars);
+    const data = email.html && opts.offset === 0 ? structuredData(email.html) : [];
 
     return {
       mailbox,
@@ -209,16 +268,20 @@ export class MailSession {
       message_id: email.messageId ?? null,
       unread: !hasSeen(meta.get("FLAGS")),
       size_bytes: size || null,
-      body,
-      body_format,
-      body_truncated,
-      message_truncated: truncatedFetch,
-      attachments: (email.attachments ?? []).map((a) => ({
-        filename: a.filename ?? null,
-        mime_type: a.mimeType,
-        size_bytes: byteLength(a.content),
-      })),
+      body: part,
+      body_format: format,
+      body_total_chars: total_chars,
+      next_offset,
+      message_truncated: truncated,
+      ...(data.length ? { structured_data: data } : {}),
+      attachments: attachmentsOf(email).map(({ bytes: _bytes, ...info }) => info),
     };
+  }
+
+  /** One attachment with its bytes; null when the message or the attachment does not exist. */
+  async attachment(mailbox: string, uid: number, index: number): Promise<AttachmentContent | null> {
+    const loaded = await this.load(mailbox, uid);
+    return loaded ? (attachmentsOf(loaded.email)[index] ?? null) : null;
   }
 
   private async parseSummaries(rows: { tokens: ImapValue[] }[], mailbox: string): Promise<MessageSummary[]> {
@@ -333,34 +396,36 @@ function clamp(n: number, lo: number, hi: number) {
   return Math.min(hi, Math.max(lo, Math.floor(n)));
 }
 
-function byteLength(c: ArrayBuffer | Uint8Array | string): number {
-  if (typeof c === "string") return new TextEncoder().encode(c).byteLength;
-  return c.byteLength;
+function toBytes(c: ArrayBuffer | Uint8Array | string): Uint8Array {
+  if (typeof c === "string") return new TextEncoder().encode(c);
+  return c instanceof Uint8Array ? c : new Uint8Array(c);
 }
 
-export function htmlToText(html: string): string {
-  let s = html;
-  s = s.replace(/<(style|script|head)\b[\s\S]*?<\/\1>/gi, "");
-  s = s.replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_m, href, label) => {
-    const text = String(label).replace(/<[^>]+>/g, "").trim();
-    return text && text !== href ? `${text} (${href})` : String(href);
+function attachmentsOf(email: Email): AttachmentContent[] {
+  return (email.attachments ?? []).map((a, index) => {
+    const bytes = toBytes(a.content);
+    const filename = a.filename ?? null;
+    return {
+      index,
+      filename,
+      mime_type: a.mimeType,
+      size_bytes: bytes.byteLength,
+      kind: kindOf(filename, a.mimeType, bytes),
+      inline: a.disposition === "inline" || a.related === true,
+      bytes,
+    };
   });
-  s = s.replace(/<(br|\/p|\/div|\/li|\/h[1-6]|\/tr|\/table)\b[^>]*>/gi, "\n");
-  s = s.replace(/<(td|th)\b[^>]*>/gi, " ");
-  s = s.replace(/<li\b[^>]*>/gi, "- ");
-  s = s.replace(/<[^>]+>/g, "");
-  s = decodeEntities(s);
-  s = s.replace(/[ \t\u00a0]+/g, " ").replace(/ *\n */g, "\n").replace(/\n{3,}/g, "\n\n");
-  return s.trim();
 }
 
-function decodeEntities(s: string): string {
-  const named: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
-  return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e: string) => {
-    if (e[0] === "#") {
-      const code = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
-      return Number.isFinite(code) && code > 0 && code < 0x110000 ? String.fromCodePoint(code) : m;
-    }
-    return named[e.toLowerCase()] ?? m;
-  });
+function bodyOf(email: Email, opts: ReadOptions): { text: string; format: MessageDetail["body_format"] } {
+  const links = (s: string) => (opts.fullLinks ? s : shortenLinks(s));
+  if (opts.format === "html") return { text: email.html ?? "", format: email.html ? "html" : "none" };
+  const plain = email.text ? links(tidy(email.text)) : "";
+  const converted = email.html ? links(htmlToText(email.html)) : "";
+  let useHtml = opts.format === "html_text";
+  // Some senders put only a stub in the plain-text part, so take the HTML when it says much more.
+  if (opts.format === "auto") useHtml = plain.length < converted.length * 0.6;
+  if (useHtml && converted) return { text: converted, format: "html-converted" };
+  if (plain) return { text: plain, format: "text" };
+  return converted ? { text: converted, format: "html-converted" } : { text: "", format: "none" };
 }
