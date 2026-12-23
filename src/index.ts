@@ -232,6 +232,23 @@ ${error ? `<p class="warn">${escape(error)}</p>` : ""}
 </form>`;
 }
 
+// Sends the browser back to Claude after the consent form is posted. This is a page
+// rather than a 302 because Chrome applies the form's CSP (form-action 'self') to
+// redirects that follow a form post, so a 302 to claude.ai is silently blocked and
+// the form just sits there. A page navigation is not covered by form-action.
+function returnToClient(redirectTo: string, extra: Headers): Response {
+  const headers = new Headers(extra);
+  headers.delete("Location");
+  const to = escape(redirectTo);
+  return page(
+    "Returning to Claude",
+    `<meta http-equiv="refresh" content="0;url=${to}">
+<h1>Returning to Claude</h1><p>If nothing happens, <a href="${to}">continue to Claude</a>.</p>`,
+    200,
+    headers,
+  );
+}
+
 function allowedHosts(env: Env): Set<string> {
   return new Set(
     String(env.ALLOWED_REDIRECT_HOSTS || "claude.ai,claude.com")
@@ -296,7 +313,7 @@ async function authorize(request: Request, env: Env): Promise<Response> {
       const handle = String(form.get("handle") ?? "");
       if (form.get("decision") !== "approve") {
         const denied = await oauth.denyConsent(request, handle);
-        return new Response(null, { status: 302, headers: denied.headers });
+        return returnToClient(denied.redirectTo, denied.headers);
       }
       const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
       if (await rateLimited(env, ip)) {
@@ -318,13 +335,13 @@ async function authorize(request: Request, env: Env): Promise<Response> {
         scope: [SCOPE],
         props: { owner: true },
       });
-      approved.headers.set("Location", redirectTo);
-      return new Response(null, { status: 302, headers: approved.headers });
+      return returnToClient(redirectTo, approved.headers);
     }
 
     return new Response("Method not allowed", { status: 405 });
   } catch (error) {
     if (error instanceof AuthorizationError && error.redirectTo) {
+      if (request.method === "POST") return returnToClient(error.redirectTo, new Headers());
       return Response.redirect(error.redirectTo, 302);
     }
     if (error instanceof AuthorizationError || error instanceof CimdFetchError) {
