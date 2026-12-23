@@ -147,7 +147,7 @@ check("read_message converts HTML to text", html2.body_format === "html-converte
 
 res = await rpc("tools/call", { name: "read_message", arguments: { uid: 105 } });
 const att = toolJson(res);
-check("read_message lists attachment names only", att.attachments.length === 1 && att.attachments[0].filename === "statement.pdf" && att.body.includes("Statement attached"), JSON.stringify(att.attachments));
+check("a broken PDF is noted without hiding the message", typeof att.attachments[0].note === "string" && att.attachments.length === 1 && att.attachments[0].filename === "statement.pdf" && att.body.includes("Statement attached"), JSON.stringify(att.attachments));
 
 // Whole emails: paging, embedded booking data, hidden characters, long links, every attachment type
 const call = async (name, args) => (await rpc("tools/call", { name, arguments: args })).body.result;
@@ -162,6 +162,9 @@ const rich = parsed(await call("read_message", { ...trash, uid: 8 }));
 check("a stub text part is passed over for the full HTML", rich.body_format === "html-converted" && rich.body.endsWith("THE END") && rich.next_offset === null);
 check("hidden characters, comments and long links are cleaned", rich.body.includes("Booking No. 1433816") && !rich.body.includes("office only") && rich.body.includes("https://links.hotel.example/…") && rich.body.includes("[image: Paid RM 920.67]"));
 check("embedded booking data is returned", rich.structured_data?.[0]?.reservationNumber === "1433");
+check("document text comes with the message", rich.attachments[0].text.includes("Receipt total RM 920.67") && /scan/.test(rich.attachments[1].note) && rich.attachments[2].text.includes("MYR 200") && rich.attachments[3].text.includes("458.5") && rich.attachments[4].text === undefined);
+const bare = parsed(await call("read_message", { ...trash, uid: 8, attachment_text: false }));
+check("document text can be left out", bare.attachments.every((a) => a.text === undefined));
 let joined = "";
 for (let at = 0; at !== null; ) {
   const p = parsed(await call("read_message", { ...trash, uid: 8, max_chars: 500, offset: at }));
