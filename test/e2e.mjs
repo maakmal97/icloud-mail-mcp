@@ -136,7 +136,7 @@ check("every tool is marked read-only", (res.body?.result?.tools ?? []).every((t
 
 res = await rpc("tools/call", { name: "list_mailboxes", arguments: {} });
 const boxes = toolJson(res);
-check("list_mailboxes skips \\Noselect and decodes UTF-7", boxes.length === 7 && !boxes.some((b) => b.name === "Parent") && boxes.some((b) => b.name === "Résumé") && boxes.some((b) => b.special_use === "Trash") && boxes.find((b) => b.name === "INBOX").unread === 3, JSON.stringify(boxes));
+check("list_mailboxes skips \\Noselect and decodes UTF-7", boxes.length === 7 && !boxes.some((b) => b.name === "Parent") && boxes.some((b) => b.name === "Résumé") && boxes.some((b) => b.special_use === "Trash") && boxes.find((b) => b.name === "INBOX").unread === 7, JSON.stringify(boxes));
 
 res = await rpc("tools/call", { name: "list_recent", arguments: { limit: 2 } });
 const recent = toolJson(res);
@@ -227,7 +227,7 @@ check("in:anywhere reaches Trash", uidsOf(q) === "21,201", uidsOf(q));
 q = await found({ query: "in:sent subject:roof" });
 check("a folder by what it is for", q.messages[0]?.mailbox === "Sent Messages");
 q = await found({ mailbox: "INBOX", since: "2026-12-14T12:00:00+08:00" });
-check("since an exact time", uidsOf(q) === "105,202", uidsOf(q));
+check("since an exact time", uidsOf(q) === "105,202,203,204,205,206", uidsOf(q));
 let bad = await call("search_messages", { query: "is:important" });
 check("an operator iCloud has no answer to says so", bad.isError && /is:unread/.test(bad.content[0].text));
 q = await found({ query: "from:majestic" });
@@ -250,6 +250,8 @@ check("a ticket reply that cites nothing still joins", ticket.messages.map((m) =
 const convs = async (args) => parsed(await call("list_conversations", { since: "2026-12-10", ...args })).conversations;
 const mine = await convs({ waiting_on: "you" });
 check("waiting on the owner: Mei, and not the newsletter or deleted mail", mine.some((c) => c.subject === "Site visit" && c.message_count === 3) && !mine.some((c) => /brief|Refund/.test(c.subject)), JSON.stringify(mine.map((c) => c.subject)));
+check("nor notices nobody reads replies to", !mine.some((c) => /Card payment|Your history/.test(c.subject)), JSON.stringify(mine.map((c) => c.subject)));
+check("but a hotel's question, and a ticket the owner wrote in, still wait", ["Your room", "Router"].every((s) => mine.some((c) => c.subject === s)), JSON.stringify(mine.map((c) => c.subject)));
 const latest = await convs({ since: "2026-12-14T00:00:00+08:00" });
 check("a short check still sees what came before", latest.find((c) => c.subject === "Site visit")?.message_count === 3 && !latest.some((c) => /roof/.test(c.subject)), JSON.stringify(latest.map((c) => [c.subject, c.message_count])));
 const theirs = await convs({ waiting_on: "them" });

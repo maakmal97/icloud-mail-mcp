@@ -433,9 +433,26 @@ export class MailSession {
           others: [...new Set(people)].filter((a) => a !== own),
           unread: !hasFlag(m.get("FLAGS"), "\\Seen"),
           replied: hasFlag(m.get("FLAGS"), "\\Answered"),
-          automatic: isBulk(email) || from.some((a) => AUTOMATIC.test(a)),
+          automatic: isBulk(email) || [...from, ...addresses(email.replyTo ?? [])].some((a) => AUTOMATIC.test(a)),
         });
       }
+    }
+    return out;
+  }
+
+  /** Which of these say, somewhere in their text, that nobody reads replies. */
+  private async unanswerable(list: Head[]): Promise<Set<Head>> {
+    const out = new Set<Head>();
+    const says = NO_REPLY_WORDS.map((w) => `BODY ${quote(w)}`).reduceRight((rest, k) => `OR ${k} ${rest}`);
+    for (const box of new Set(list.map((m) => m.mailbox))) {
+      const here = list.filter((m) => m.mailbox === box);
+      await this.examine(box);
+      // Only a refinement: without it the message simply counts as waiting.
+      const found = await this.find([` UID ${here.map((m) => m.uid).join(",")} ${says}`]).catch((err) => {
+        if (err instanceof ImapError) return [] as number[];
+        throw err;
+      });
+      for (const m of here) if (found.includes(m.uid)) out.add(m);
     }
     return out;
   }
@@ -453,14 +470,19 @@ export class MailSession {
       cut ||= heads.length === MAX_HEADS && heads.every((h) => h.time > from);
       all.push(...heads);
     }
+    const groups = groupThreads(dedupe(all));
+    const unanswerable = await this.unanswerable(
+      groups.map((g) => g.filter((m) => m.role !== "Drafts")).filter((g) => !g.some((m) => m.mine)).flatMap((g) => g.slice(-1)).filter((m) => m.time >= from && !m.automatic && !m.replied && m.role !== "Trash"),
+    );
     const picked: { c: Omit<Conversation, "last_message">; last: Head }[] = [];
-    for (const group of groupThreads(dedupe(all))) {
+    for (const group of groups) {
       const draft = group.find((m) => m.role === "Drafts");
       const sent = group.filter((m) => m.role !== "Drafts");
       const last = sent[sent.length - 1];
       if (!last || last.time < from) continue;
-      const done = last.automatic || last.replied || last.role === "Trash" || !last.others.length;
-      const waiting_on = last.mine ? (last.others.length && !last.others.every((o) => AUTOMATIC.test(o)) ? "them" : "nobody") : done ? "nobody" : "you";
+      const deleted = last.role === "Trash" || !last.others.length;
+      const done = deleted || (last.mine ? last.others.every((o) => AUTOMATIC.test(o)) : last.automatic || last.replied || unanswerable.has(last));
+      const waiting_on = done ? "nobody" : last.mine ? "them" : "you";
       if (opts.waitingOn !== "any" && opts.waitingOn !== waiting_on) continue;
       picked.push({
         c: {
@@ -868,6 +890,9 @@ function hasFlag(flags: ImapValue | undefined, flag: string): boolean {
 
 /** Senders nobody answers. */
 const AUTOMATIC = /^(?:no[._-]?reply|do[._-]?not[._-]?reply|noreply|donotreply|mailer-daemon|postmaster|notifications?|alerts?)\b|[._+-]no[._-]?reply@/i;
+
+/** How banks, shops and the like say it in the text. */
+const NO_REPLY_WORDS = ["not reply to this", "not reply this", "not reply directly", "system generated", "system-generated", "automatically generated", "auto-generated", "computer generated", "computer-generated"];
 
 function isBulk(email: Email): boolean {
   return (email.headers ?? []).some(

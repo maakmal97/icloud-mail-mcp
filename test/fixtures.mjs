@@ -59,7 +59,8 @@ ${part("application/pdf", "receipt.pdf", pdf(["Receipt total RM 920.67", "Page t
 `;
 
 // Conversations: one waiting on the owner, one waiting on the other side, one that a ticket system
-// broke by citing no ids, one already deleted, and a newsletter.
+// broke by citing no ids, one already deleted, a newsletter, and
+// notices that no one reads replies to.
 const mail = (uid, flags, day, headers, body) => ({
   uid,
   flags,
@@ -70,14 +71,20 @@ export const conversation = {
   inbox: [
     mail(201, "\\Seen", 14, "From: Mei Tan <mei@client.example>\nTo: test@example.com, Raj <raj@client.example>\nSubject: Re: Site visit\nMessage-ID: <visit-3@client.example>\nIn-Reply-To: <visit-2@example.com>\nReferences: <visit-1@client.example> <visit-2@example.com>", "Thursday at 3 works. Can you confirm the address?\n\nOn Sun, 13 Dec 2026, Owner wrote:\n> Would Thursday suit?"),
     mail(202, "", 15, "From: Daily News <news@paper.example>\nTo: test@example.com\nSubject: Today in brief\nMessage-ID: <news-1@paper.example>\nList-Unsubscribe: <https://paper.example/u>", "Headlines."),
+    mail(203, "", 15, "From: Bank <info@alerts.bank.example>\nReply-To: no-reply@alerts.bank.example\nTo: test@example.com\nSubject: Card payment\nMessage-ID: <pay-1@bank.example>", "RM 17.90 was paid."),
+    mail(204, "", 15, "From: Wallet <wallet@wallet.example>\nTo: test@example.com\nSubject: Your history\nMessage-ID: <hist-1@wallet.example>", "Your file is ready.\n\nPlease do not reply this e-mail as this is a system generated email."),
+    mail(205, "", 15, "From: Front Desk <desk@hotel.example>\nTo: test@example.com\nSubject: Your room\nMessage-ID: <room-1@hotel.example>", "You did not reply yesterday. Shall we hold the room?"),
+    mail(206, "", 15, "From: Agent <agent@tickets.example>\nTo: test@example.com\nSubject: Re: Router\nMessage-ID: <router-2@tickets.example>\nIn-Reply-To: <router-1@example.com>", "This is an automatically generated e-mail.\n\nWhich model is it?"),
   ],
   sent: [
     mail(301, "\\Seen", 13, "From: test@example.com\nTo: Mei Tan <mei@client.example>\nSubject: Re: Site visit\nMessage-ID: <visit-2@example.com>\nIn-Reply-To: <visit-1@client.example>\nReferences: <visit-1@client.example>", "Would Thursday suit?\n\nOn Sat, 12 Dec 2026, Mei Tan wrote:\n> Shall we meet?"),
     mail(302, "\\Seen", 11, "From: test@example.com\nTo: Ali <ali@builder.example>\nSubject: Quote for the roof\nMessage-ID: <roof-1@example.com>", "Could you send me a quote?"),
     mail(303, "\\Seen", 12, "From: test@example.com\nTo: Help Desk <support@tickets.example>\nSubject: Refund request\nMessage-ID: <refund-1@example.com>", "Please refund me."),
+    mail(304, "\\Seen", 13, "From: test@example.com\nTo: Agent <agent@tickets.example>\nSubject: Router\nMessage-ID: <router-1@example.com>", "My router is broken."),
   ],
   trash: [
     mail(21, "\\Seen", 12, "From: Mei Tan <mei@client.example>\nTo: test@example.com\nSubject: Site visit\nMessage-ID: <visit-1@client.example>", "Shall we meet?"),
     mail(22, "\\Seen", 16, "From: Help Desk <support@tickets.example>\nTo: test@example.com\nSubject: Refund request\nMessage-ID: <t-99@tickets.example>", "Your refund is on its way."),
+    mail(23, "\\Seen", 15, "From: test@example.com\nTo: Me <me@other.example>\nSubject: Trying it out\nMessage-ID: <try-1@example.com>", "Hello."),
   ],
 };
