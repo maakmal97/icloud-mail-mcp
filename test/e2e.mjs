@@ -119,6 +119,16 @@ const toolJson = (res) => JSON.parse(res.body.result.content[0].text);
 
 let res = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e", version: "1" } });
 check("initialize", res.status === 200 && !!res.body?.result?.serverInfo, JSON.stringify(res.body?.result?.serverInfo ?? res.raw ?? res.body).slice(0, 120));
+{
+  const info = res.body?.result?.serverInfo ?? {};
+  check("the server names itself and carries an inline icon", info.title === "iCloud Mail" && /^data:image\/png;base64,iVBOR/.test(info.icons?.[0]?.src ?? ""), JSON.stringify(info).slice(0, 200));
+  check("server info stays under Claude's 16,000 characters", JSON.stringify(info).length < 16_000, JSON.stringify(info).length);
+  for (const p of ["/icon.png", "/favicon.ico", "/favicon.png", "/apple-touch-icon.png"]) {
+    const icon = await fetch(new URL(p, "http://localhost:8787"));
+    const head = new Uint8Array(await icon.arrayBuffer());
+    check(`${p} is a picture`, icon.status === 200 && icon.headers.get("content-type") === "image/png" && head[0] === 0x89 && head[1] === 0x50);
+  }
+}
 res = await rpc("tools/list", {});
 const names = res.body?.result?.tools?.map((t) => t.name) ?? [];
 check("a connection with nothing ticked gets only the reading tools", names.length === 7 && ["list_mailboxes", "list_recent", "search_messages", "read_message", "read_attachment", "read_thread", "list_conversations"].every((n) => names.includes(n)), names.join(","));

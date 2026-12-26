@@ -22,6 +22,7 @@ import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import { attachmentText, toBase64 } from "./attachments";
 import { parseAddress } from "./compose";
+import { ICON_32, ICON_128 } from "./icon";
 import { type MailConfig, withMail } from "./mail";
 import { type SendConfig, saveDraft, sendDraft, sendNew } from "./outgoing";
 import { pageOf } from "./text";
@@ -163,7 +164,15 @@ function createServer(env: Env, scopes: string[]) {
   const [organise, send] = [scopes.includes(ORGANIZE), scopes.includes(SEND)];
   const missing = [...(organise ? [] : ["organise mail or save drafts"]), ...(send ? [] : ["send mail"])];
   const server = new McpServer(
-    { name: "icloud-mail", version: "2.0.0" },
+    {
+      name: "icloud-mail",
+      title: "iCloud Mail",
+      version: "2.0.1",
+      description: "Read, organise, draft and send iCloud Mail.",
+      websiteUrl: PUBLIC_URL,
+      // Inline, since Claude does not fetch an icon from a link.
+      icons: [{ src: `data:image/png;base64,${ICON_128}`, mimeType: "image/png", sizes: ["128x128"] }],
+    },
     {
       instructions: missing.length
         ? `${INSTRUCTIONS}\n- The owner has not allowed this connection to ${missing.join(" or ")}. To change that, they disconnect and reconnect iCloud Mail in Claude's connector settings and tick the box.`
@@ -565,7 +574,7 @@ const PAGE_HEADERS = {
   "Content-Type": "text/html; charset=utf-8",
   "Cache-Control": "no-store",
   "X-Frame-Options": "DENY",
-  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; frame-ancestors 'none'",
   "Referrer-Policy": "no-referrer",
 };
 
@@ -579,10 +588,10 @@ function page(title: string, body: string, status = 200, extra?: Headers): Respo
     if (k.toLowerCase() !== "set-cookie" && !headers.has(k)) headers.set(k, v);
   });
   const html = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${escape(title)}</title>
+<title>${escape(title)}</title><link rel="icon" href="/icon.png" type="image/png">
 <style>body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem;color:#1d1d1f}
 input[type=password]{width:100%;padding:.6rem;font-size:1rem;margin:.5rem 0 1rem;box-sizing:border-box}
-button{padding:.6rem 1.2rem;font-size:1rem;margin-right:.5rem}.warn{color:#b3261e}.muted{color:#6e6e73;font-size:.9rem}.pick{display:flex;gap:.75rem;margin:0 0 1rem}.pick input{width:1.4rem;height:1.4rem;flex:none}</style>
+button{padding:.6rem 1.2rem;font-size:1rem;margin-right:.5rem}.logo{display:block;border-radius:14px;margin-bottom:1rem}.warn{color:#b3261e}.muted{color:#6e6e73;font-size:.9rem}.pick{display:flex;gap:.75rem;margin:0 0 1rem}.pick input{width:1.4rem;height:1.4rem;flex:none}</style>
 <body>${body}</body></html>`;
   return new Response(html, { status, headers });
 }
@@ -599,7 +608,7 @@ function consentForm(handle: string, details: { clientName: string; clientDomain
       } wants access to your iCloud Mail.</p>
 <p>Access will be sent to <strong>${escape(details.redirectHost)}</strong>.</p>`
     : "";
-  return `<h1>iCloud Mail connector</h1>${who}
+  return `<img class="logo" src="/icon.png" width="64" height="64" alt=""><h1>iCloud Mail connector</h1>${who}
 <p>It can always list folders, and search and read messages. Choose what else it may do:</p>
 ${error ? `<p class="warn">${escape(error)}</p>` : ""}
 <form method="post" action="/authorize">
@@ -734,14 +743,25 @@ async function authorize(request: Request, env: Env): Promise<Response> {
   }
 }
 
+const ICONS: Record<string, string> = {
+  "/icon.png": ICON_128,
+  "/apple-touch-icon.png": ICON_128,
+  "/favicon.png": ICON_32,
+  "/favicon.ico": ICON_32, // Browsers go by the content, not the name.
+};
+
 const defaultHandler = {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/authorize") return authorize(request, env);
-    if (url.pathname === "/") {
-      return new Response("iCloud Mail MCP server. Connect at /mcp.", {
-        headers: { "Content-Type": "text/plain; charset=utf-8" },
+    const icon = ICONS[url.pathname];
+    if (icon) {
+      return new Response(Uint8Array.from(atob(icon), (c) => c.charCodeAt(0)), {
+        headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=86400" },
       });
+    }
+    if (url.pathname === "/") {
+      return page("iCloud Mail", '<img class="logo" src="/icon.png" width="64" height="64" alt=""><h1>iCloud Mail</h1><p>A private connector for Claude. Connect at <strong>/mcp</strong>.</p>');
     }
     return new Response("Not found", { status: 404 });
   },
@@ -759,6 +779,7 @@ export default new OAuthProvider<Env>({
   requiredScopes: [SCOPE],
   resourceMetadata: {
     resource: `${PUBLIC_URL}/mcp`,
+    resource_name: "iCloud Mail",
     authorization_servers: [PUBLIC_URL],
   },
   accessTokenTTL: 3600,
