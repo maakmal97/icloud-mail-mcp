@@ -83,13 +83,17 @@ Or, after the Worker exists, set the three secrets in the dashboard: Workers & P
 
 ## Connect it to Claude
 
-Settings > Plugins > Add custom connector, URL `https://icloud-mail-mcp.qyts8mh72kyg.workers.dev/mcp`, OAuth fields left blank. Claude opens the sign-in page: tick what it may do, enter the connector passphrase and press Allow.
+Settings > Plugins > Add custom connector, URL `https://icloud-mail-mcp.qyts8mh72kyg.workers.dev/mcp`, OAuth fields left blank. Name it "iCloud Mail": Claude shows the name given here, and the only way to change it later is to remove the connector and add it again. Claude opens the sign-in page: tick what it may do, enter the connector passphrase and press Allow.
 
 ## Change what it may do
 
 What you ticked stays with the connection. To change it, or after updating from the read-only version (1.x), which stays read-only until you do this: open Claude's connector settings, disconnect iCloud Mail, connect it again, tick the boxes you want, enter the passphrase and press Allow. This works from a phone.
 
 In the same settings you can set each tool to run by itself, ask first, or stay blocked.
+
+## Name and icon
+
+The server sends its name and icon (`assets/icon.svg`, as PNGs in `src/icon.ts`) to every app that asks. Claude's connector list has been reported to ignore that and show the icon of the web address's domain instead, which for `workers.dev` is Cloudflare's. An address on a domain of your own would be the way around it.
 
 ## Limits
 
