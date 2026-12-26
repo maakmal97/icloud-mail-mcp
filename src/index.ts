@@ -167,7 +167,7 @@ function createServer(env: Env, scopes: string[]) {
     {
       name: "icloud-mail",
       title: "iCloud Mail",
-      version: "2.0.1",
+      version: "2.0.2",
       description: "Read, organise, draft and send iCloud Mail.",
       websiteUrl: PUBLIC_URL,
       // Inline, since Claude does not fetch an icon from a link.

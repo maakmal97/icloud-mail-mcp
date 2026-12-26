@@ -99,7 +99,7 @@ The server sends its name and icon (`assets/icon.svg`, as PNGs in `src/icon.ts`)
 
 - Files on one message: 14 MB in all (iCloud takes 20 MB a message once encoded).
 - iCloud has folders and flags, not Gmail's labels, categories, snooze or undo send.
-- `waiting_on` goes by who wrote last and leaves out newsletters and automatic senders. It is a guess.
+- `waiting_on` goes by who wrote last and leaves out newsletters, automatic senders and mail that says not to reply. It is a guess.
 
 ## Tests
 
