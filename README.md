@@ -1,6 +1,8 @@
-# iCloud Mail connector
+# iCloud Mail and Yahoo Mail connectors
 
-A small remote MCP server on Cloudflare Workers that lets Claude work with your iCloud Mail: read and search it, follow conversations, tidy it, write drafts and, only if you allow it, send. It never deletes anything for good.
+Two private connectors from one code base, each its own Cloudflare Worker with its own sign-in page, passphrase and secrets: `icloud-mail-mcp` (`wrangler.jsonc`) and `yahoo-mail-mcp` (`wrangler.yahoo.jsonc`). `src/provider.ts` holds everything that differs. What follows is true of both; [Yahoo Mail](#yahoo-mail) says what Yahoo adds.
+
+A small remote MCP server on Cloudflare Workers that lets Claude work with your mail: read and search it, follow conversations, tidy it, write drafts and, only if you allow it, send. It never deletes anything for good.
 
 You choose what it may do on the sign-in page. Reading is always on; the other two are tick boxes, and a tool you did not allow does not exist for Claude.
 
@@ -26,7 +28,7 @@ You choose what it may do on the sign-in page. Reading is always on; the other t
 | `send_message` | Send a new message, reply or forward |
 | `send_draft` | Send a draft as it stands |
 
-`search_messages` understands `from:`, `to:`, `cc:`, `bcc:`, `subject:`, `is:`, `has:attachment`, `after:`, `before:`, `newer_than:`, `older_than:`, `larger:`, `smaller:`, `in:`, `"exact phrases"`, `-not`, `OR` and brackets. It refuses what iCloud has no match for, rather than ignoring it.
+`search_messages` understands `from:`, `to:`, `cc:`, `bcc:`, `subject:`, `is:`, `has:attachment`, `after:`, `before:`, `newer_than:`, `older_than:`, `larger:`, `smaller:`, `in:`, `"exact phrases"`, `-not`, `OR` and brackets. It refuses what the mail service has no match for, rather than ignoring it.
 
 ## What it can't do to your mail
 
@@ -34,7 +36,7 @@ You choose what it may do on the sign-in page. Reading is always on; the other t
 - Reading never marks a message as read (`BODY.PEEK`).
 - Nothing is deleted for good. "Delete" is a move to Trash. The client refuses `EXPUNGE` and `DELETE`, and refuses to remove a message from a folder unless the server has just confirmed copying that same message elsewhere.
 - Sending names every recipient in the request, so the approval Claude shows you says who it goes to. A draft is only sent if its recipients and subject still match what was approved.
-- The password goes to iCloud's mail server only after the connection is encrypted.
+- The password goes to the mail server only after the connection is encrypted.
 - If the connection drops just as a message is handed over, the answer says it may have been sent, so it is not sent twice.
 
 Mail is written by other people, and a message can try to give Claude orders. The tools tell Claude to treat mail as information only, but that is advice, not a lock. For the two sending tools, "Always ask" in Claude's connector settings is the safe choice.
@@ -47,7 +49,35 @@ Mail is written by other people, and a message can try to give Claude orders. Th
 - Tokens last 1 hour and refresh for as long as the connector is used; 30 days idle ends the grant.
 - Your iCloud address and app-specific password live only as Worker secrets. They are not in the code, the config or any log.
 
-## Settings
+## Yahoo Mail
+
+Every tool above, and five for clearing out an old, full mailbox:
+
+| Tool | What it does |
+|---|---|
+| `list_senders` | Who fills a folder: messages, unread, newsletters, size, dates, sample subjects and how to unsubscribe, by address or by domain |
+| `plan_clean_up` | Works out exactly which messages would go, by search, by sender or both, and changes nothing. Says how many, from whom, and which subjects look like receipts, bookings, accounts or contracts |
+| `run_clean_up` | Moves the messages of that plan to Trash, Archive or a folder, thousands at a time |
+| `undo_clean_up` | Puts them back |
+| `unsubscribe` | Leaves a mailing list through its one-click address (RFC 8058) |
+
+- **What a clean-up holds back** unless you ask otherwise: starred mail, mail you replied to, and mail from anyone you have ever written to.
+- **Only what was planned moves.** Yahoo's search is a first cut: each message is checked again against what was asked, by its own headers. The run moves those very messages (same id, same size), and leaves any you have starred or answered since. The number of messages is part of the approval.
+- **Yahoo empties Trash after 7 days and spam after 30**, and that can't be changed ([Yahoo help](https://help.yahoo.com/kb/trash-spam-folders-regularly-emptied-sln3518.html)). Within 7 days a clean-up can be undone.
+- **Older mail.** Yahoo's usual server shows apps only the newest 10,000 messages of a folder. `older_mail` goes through Yahoo's second server (`export.imap.mail.yahoo.com`), which is slower and at times doesn't answer. Results say when mail is out of reach.
+- **Unsubscribing** uses a link only if Yahoo confirms that the sender signed the message, and only on a public https site; never for spam.
+- A plan is kept for 8 days in the Worker's storage as message ids and sizes, never senders, subjects or text.
+- Yahoo ignores "not" in searches and shortens long results without saying so, so the connector does those parts itself.
+
+| Name | Kind | Value |
+|---|---|---|
+| `YAHOO_EMAIL` | secret | the full address |
+| `YAHOO_APP_PASSWORD` | secret | an app password: Yahoo's Account Security page > External connections > Create app password. The normal password does not work here |
+| `ACCESS_PASSWORD` | secret | a long passphrase you make up; you type it once when connecting |
+
+Its address is `https://yahoo-mail-mcp.qyts8mh72kyg.workers.dev/mcp`.
+
+## Settings of the iCloud connector
 
 | Name | Kind | Value |
 |---|---|---|
@@ -98,7 +128,7 @@ The server sends its name and icon (`assets/icon.svg`, as PNGs in `src/icon.ts`)
 ## Limits
 
 - Files on one message: 14 MB in all (iCloud takes 20 MB a message once encoded).
-- iCloud has folders and flags, not Gmail's labels, categories, snooze or undo send.
+- iCloud and Yahoo have folders and flags, not Gmail's labels, categories, snooze or undo send.
 - `waiting_on` goes by who wrote last and leaves out newsletters, automatic senders and mail that says not to reply. It is a guess.
 
 ## Tests
@@ -106,9 +136,10 @@ The server sends its name and icon (`assets/icon.svg`, as PNGs in `src/icon.ts`)
 ```sh
 npm run check       # TypeScript
 npm run test:unit   # parsers, search text, conversations, building mail, the write and password guards
-npm run test:e2e    # full OAuth flow and every tool
+npm run test:e2e         # full OAuth flow and every tool, as iCloud
+npm run test:e2e:yahoo   # the same as Yahoo, with the clean-up tools on a folder of 12,000 messages
 ```
 
-`test:e2e` starts everything it needs: the Worker in `wrangler dev`, and a fake iCloud (IMAP on 1143, SMTP with real STARTTLS on 1587) with a throwaway certificate. It never touches a real mailbox.
+Each starts everything it needs: the Worker in `wrangler dev`, and a fake mail server with a throwaway certificate. The fake Yahoo copies the oddities above. Neither touches a real mailbox, and both can run at once.
 
-`IMAP_TLS=off` in `.dev.vars.test` exists only for that fake server. Production always uses TLS to `imap.mail.me.com:993` and STARTTLS to `smtp.mail.me.com:587`.
+`IMAP_TLS=off` in the `.dev.vars.*test` files exists only for that fake server. Production always uses TLS on port 993 and STARTTLS on port 587.

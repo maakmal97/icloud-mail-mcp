@@ -1,0 +1,12 @@
+PROVIDER=yahoo
+PUBLIC_URL=http://localhost:8788
+ALLOWED_REDIRECT_HOSTS=localhost,claude.ai,claude.com
+IMAP_HOST=127.0.0.1
+IMAP_PORT=1153
+IMAP_DEEP_PORT=1154
+IMAP_TLS=off
+SMTP_HOST=localhost
+SMTP_PORT=1597
+YAHOO_EMAIL=test@example.com
+YAHOO_APP_PASSWORD="test-app -password"
+ACCESS_PASSWORD=correct horse battery staple

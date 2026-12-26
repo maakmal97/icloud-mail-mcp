@@ -7,6 +7,9 @@ import assert from "node:assert/strict";
 
 const BASE = process.env.BASE || "http://localhost:8787";
 const REDIRECT = "http://localhost:9999/callback";
+const YAHOO = process.env.PROVIDER === "yahoo";
+/** The same folders under each service's own names. */
+const [TRASH, SENT, DRAFTS] = YAHOO ? ["Trash", "Sent", "Draft"] : ["Deleted Messages", "Sent Messages", "Drafts"];
 const PASSPHRASE = "correct horse battery staple";
 const results = [];
 const check = (name, cond, extra = "") => {
@@ -121,22 +124,22 @@ let res = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities:
 check("initialize", res.status === 200 && !!res.body?.result?.serverInfo, JSON.stringify(res.body?.result?.serverInfo ?? res.raw ?? res.body).slice(0, 120));
 {
   const info = res.body?.result?.serverInfo ?? {};
-  check("the server names itself and carries an inline icon", info.title === "iCloud Mail" && /^data:image\/png;base64,iVBOR/.test(info.icons?.[0]?.src ?? ""), JSON.stringify(info).slice(0, 200));
+  check("the server names itself and carries an inline icon", info.title === (YAHOO ? "Yahoo Mail" : "iCloud Mail") && /^data:image\/png;base64,iVBOR/.test(info.icons?.[0]?.src ?? ""), JSON.stringify(info).slice(0, 200));
   check("server info stays under Claude's 16,000 characters", JSON.stringify(info).length < 16_000, JSON.stringify(info).length);
   for (const p of ["/icon.png", "/favicon.ico", "/favicon.png", "/apple-touch-icon.png"]) {
-    const icon = await fetch(new URL(p, "http://localhost:8787"));
+    const icon = await fetch(new URL(p, BASE));
     const head = new Uint8Array(await icon.arrayBuffer());
     check(`${p} is a picture`, icon.status === 200 && icon.headers.get("content-type") === "image/png" && head[0] === 0x89 && head[1] === 0x50);
   }
 }
 res = await rpc("tools/list", {});
 const names = res.body?.result?.tools?.map((t) => t.name) ?? [];
-check("a connection with nothing ticked gets only the reading tools", names.length === 7 && ["list_mailboxes", "list_recent", "search_messages", "read_message", "read_attachment", "read_thread", "list_conversations"].every((n) => names.includes(n)), names.join(","));
+check("a connection with nothing ticked gets only the reading tools", names.length === (YAHOO ? 8 : 7) && ["list_mailboxes", "list_recent", "search_messages", "read_message", "read_attachment", "read_thread", "list_conversations"].every((n) => names.includes(n)), names.join(","));
 check("every tool is marked read-only", (res.body?.result?.tools ?? []).every((t) => t.annotations?.readOnlyHint === true));
 
 res = await rpc("tools/call", { name: "list_mailboxes", arguments: {} });
 const boxes = toolJson(res);
-check("list_mailboxes skips \\Noselect and decodes UTF-7", boxes.length === 7 && !boxes.some((b) => b.name === "Parent") && boxes.some((b) => b.name === "Résumé") && boxes.some((b) => b.special_use === "Trash") && boxes.find((b) => b.name === "INBOX").unread === 7, JSON.stringify(boxes));
+check("list_mailboxes skips \\Noselect and decodes UTF-7", boxes.length === (YAHOO ? 8 : 7) && !boxes.some((b) => b.name === "Parent") && boxes.some((b) => b.name === "Résumé") && boxes.some((b) => b.special_use === "Trash") && boxes.find((b) => b.name === "INBOX").unread === 7, JSON.stringify(boxes));
 
 res = await rpc("tools/call", { name: "list_recent", arguments: { limit: 2 } });
 const recent = toolJson(res);
@@ -165,7 +168,7 @@ check("a broken PDF is noted without hiding the message", typeof att.attachments
 // Whole emails: paging, embedded booking data, hidden characters, long links, every attachment type
 const call = async (name, args) => (await rpc("tools/call", { name, arguments: args })).body.result;
 const parsed = (result) => JSON.parse(result.content[0].text);
-const trash = { mailbox: "Deleted Messages" };
+const trash = { mailbox: TRASH };
 let page1 = parsed(await call("search_messages", { ...trash, from: "trip", limit: 1 }));
 check("newest by date comes first, whatever order it was deleted in", page1.total_matches === 2 && page1.messages[0].uid === 8 && page1.next_offset === 1);
 page1 = parsed(await call("search_messages", { ...trash, from: "trip", limit: 1, offset: 1 }));
@@ -225,7 +228,7 @@ check("no mailbox means everything but Trash and Junk, and says what is there", 
 q = await found({ query: "from:tan in:anywhere" });
 check("in:anywhere reaches Trash", uidsOf(q) === "21,201", uidsOf(q));
 q = await found({ query: "in:sent subject:roof" });
-check("a folder by what it is for", q.messages[0]?.mailbox === "Sent Messages");
+check("a folder by what it is for", q.messages[0]?.mailbox === SENT);
 q = await found({ mailbox: "INBOX", since: "2026-12-14T12:00:00+08:00" });
 check("since an exact time", uidsOf(q) === "105,202,203,204,205,206", uidsOf(q));
 let bad = await call("search_messages", { query: "is:important" });
@@ -237,7 +240,7 @@ check("a snippet from a long HTML message", q.messages[0].snippet.startsWith("Bo
 q = await found({ query: "from:paper.example" });
 check("newsletters are marked as bulk", q.messages[0].bulk === true);
 bad = await call("list_recent", { mailbox: "Nowhere" });
-check("an unknown folder lists the real ones", bad.isError && bad.content[0].text.includes("Deleted Messages"));
+check("an unknown folder lists the real ones", bad.isError && bad.content[0].text.includes(TRASH));
 
 // ---- conversations ----------------------------------------------------------
 
@@ -284,11 +287,11 @@ let have = await toolNames();
 check("organising alone brings drafts but no sending", have.includes("save_draft") && !have.some((n) => n.startsWith("send_")), have.join());
 tok = await signIn({ organise: "yes", send: "yes" });
 have = await toolNames();
-check("both boxes bring every tool", have.length === 14, String(have.length));
+check("both boxes bring every tool", have.length === (YAHOO ? 19 : 14), String(have.length));
 
 /** Talks straight to the fake mail server. */
 const control = (line) => new Promise((done) => {
-  const s = net.connect(1143, "127.0.0.1", () => s.write(`x ${line}\r\n`));
+  const s = net.connect(YAHOO ? 1153 : 1143, "127.0.0.1", () => s.write(`x ${line}\r\n`));
   s.on("data", (d) => { if (d.toString().includes("x OK")) { s.destroy(); done(); } });
 });
 const box = async (mailbox) => parsed(await call("list_recent", { mailbox, limit: 50 }));
@@ -297,7 +300,7 @@ let out = parsed(await call("update_messages", { uids: [102, 999], read: true, f
 check("marking read and flagged, naming what isn't there", out.messages[0].unread === false && out.messages[0].flagged === true && out.not_found.join() === "999", JSON.stringify(out));
 out = parsed(await call("move_messages", { uids: [102, 105], to: "archive" }));
 check("moving returns the new uids", out.to === "Archive" && out.moved.length === 2 && (await box("Archive")).map((m) => m.uid).sort().join() === out.moved.map((m) => m.new_uid).join(), JSON.stringify(out));
-bad = await call("move_messages", { uids: [101], to: "Deleted Messages" });
+bad = await call("move_messages", { uids: [101], to: TRASH });
 check("moving to Trash has its own tool", bad.isError === true);
 await control("XCAPS IMAP4rev1 UIDPLUS");
 out = parsed(await call("trash_messages", { uids: [101] }));
@@ -311,7 +314,7 @@ check("a new folder with accents", parsed(await call("list_mailboxes", {})).some
 
 // Drafts
 out = parsed(await call("save_draft", { reply_to: { uid: 201 }, reply_all: true, body: "It is 5 Jalan Example.\nSee you – Thursday." }));
-check("a drafted reply addresses itself", out.to.join() === "Mei Tan <mei@client.example>" && out.cc.join() === "Raj <raj@client.example>" && out.subject === "Re: Site visit" && out.mailbox === "Drafts" && out.uid > 0, JSON.stringify(out));
+check("a drafted reply addresses itself", out.to.join() === "Mei Tan <mei@client.example>" && out.cc.join() === "Raj <raj@client.example>" && out.subject === "Re: Site visit" && out.mailbox === DRAFTS && out.uid > 0, JSON.stringify(out));
 const first = out.uid;
 let conv = (await convs({ waiting_on: "you" })).find((c) => c.subject === "Site visit");
 check("the conversation shows the draft and still waits", conv?.draft?.uid === first, JSON.stringify(conv?.draft));
@@ -353,6 +356,8 @@ parsed(await call("send_message", { to: ["a@friend.example"], subject: "Hi\r\nBc
 check("a subject can't smuggle a header", !/^Bcc:/m.test(outbox().at(-1).raw) && outbox().at(-1).to.length === 1);
 bad = await call("send_message", { to: ["a@friend.example"], subject: "vanish", body: "x" });
 check("a lost answer says it may have been sent", bad.isError && /may have been sent/.test(bad.content[0].text), bad.content[0].text);
+
+if (YAHOO) await (await import("./e2e-yahoo.mjs")).default({ call, parsed, check, control, box });
 
 // 6. A token for this resource with a bad value is refused
 r = await fetch(`${BASE}/mcp`, { method: "POST", headers: { authorization: "Bearer nope", "content-type": "application/json" }, body: "{}" });
