@@ -1,13 +1,17 @@
-// High-level, read-only mail operations on top of the IMAP client.
-import PostalMime, { type Email } from "postal-mime";
-import { ImapClient, ImapError, type ImapValue, type Transport, astring, asText } from "./imap";
+// High-level mail operations on top of the IMAP client.
+import PostalMime, { type Email, decodeWords } from "postal-mime";
+import { ImapClient, ImapError, type ImapValue, type Transport, astring, asText, quote } from "./imap";
 import { type AttachmentKind, attachmentText, kindOf } from "./attachments";
+import { type Parts, imapDate, parseQuery, sinceMoment } from "./query";
 import { htmlToText, pageOf, shortenLinks, structuredData, tidy } from "./text";
+import { type Threadable, baseSubject, groupThreads, idsIn, withoutQuoted } from "./threads";
 import { decodeMailbox, encodeMailbox } from "./utf7";
 
 export interface MailConfig {
   user: string;
   password: string;
+  /** The owner's own address, to tell sent mail from received. */
+  address: string;
   connect: () => Transport;
   timeoutMs?: number;
 }
@@ -15,6 +19,8 @@ export interface MailConfig {
 export interface MailboxInfo {
   name: string;
   special_use?: string;
+  total?: number;
+  unread?: number;
 }
 
 export interface MessageSummary {
@@ -23,15 +29,64 @@ export interface MessageSummary {
   date: string | null;
   from: string;
   to: string;
+  cc?: string;
   subject: string;
   unread: boolean;
+  flagged: boolean;
+  /** Answered, from this connector or from another mail app. */
+  replied: boolean;
+  /** A newsletter or other automatic mailing. */
+  bulk?: boolean;
   size_bytes: number | null;
+  attachments?: string[];
+  snippet?: string;
 }
 
-export interface MessageDetail extends MessageSummary {
+/** A message as conversations need it. */
+interface Head extends Threadable {
+  mailbox: string;
+  role: string;
+  uid: number;
+  date: string | null;
+  from: string;
+  to: string;
+  unread: boolean;
+  replied: boolean;
+  automatic: boolean;
+}
+
+export interface Conversation {
+  subject: string;
+  with: string[];
+  message_count: number;
+  last_date: string | null;
+  /** Who has to write next: "you", "them", or "nobody" for automatic, answered or deleted mail. */
+  waiting_on: "you" | "them" | "nobody";
+  last_message: MessageSummary;
+  /** A reply already drafted for this conversation. */
+  draft?: { mailbox: string; uid: number };
+}
+
+export interface ThreadMessage {
+  mailbox: string;
+  uid: number;
+  date: string | null;
+  from: string;
+  to: string;
+  cc: string;
+  sent_by_you: boolean;
+  is_draft?: true;
+  unread: boolean;
+  body: string;
+  body_truncated: boolean;
+  attachments: { index: number; filename: string | null; mime_type: string; size_bytes: number }[];
+}
+
+export interface MessageDetail extends Omit<MessageSummary, "attachments" | "snippet" | "bulk"> {
   cc: string;
   reply_to: string;
   message_id: string | null;
+  in_reply_to: string | null;
   body: string;
   body_format: "text" | "html-converted" | "html" | "none";
   body_total_chars: number;
@@ -66,29 +121,40 @@ export interface ReadOptions {
 
 export interface AttachmentContent extends AttachmentInfo {
   bytes: Uint8Array;
+  /** How the HTML refers to a picture inside the message. */
+  content_id?: string;
 }
 
 export interface SearchResult {
   total_matches: number;
   next_offset: number | null;
   messages: MessageSummary[];
+  /** Matches left out because they are in Trash or Junk. */
+  also_in_trash_or_junk?: number;
 }
 
 export interface SearchCriteria {
   mailbox?: string;
+  query?: string;
   from?: string;
   to?: string;
   subject?: string;
   text?: string;
-  since?: string; // YYYY-MM-DD
+  since?: string; // YYYY-MM-DD, or an exact date and time
   before?: string; // YYYY-MM-DD
   unread_only?: boolean;
+  has_attachment?: boolean;
   limit?: number;
   offset?: number;
 }
 
-const SUMMARY_ITEMS =
-  "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)])";
+const HEAD_FIELDS =
+  "BODY.PEEK[HEADER.FIELDS (FROM REPLY-TO TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES LIST-ID LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED CONTENT-TYPE CONTENT-TRANSFER-ENCODING)]";
+/** Enough of the body to show how a message starts. */
+const SNIPPET_BYTES = 8000;
+const SNIPPET_CHARS = 200;
+const HEAD_ITEMS = `(UID FLAGS INTERNALDATE ${HEAD_FIELDS})`;
+const SUMMARY_ITEMS = `(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE ${HEAD_FIELDS} BODY.PEEK[TEXT]<0.${SNIPPET_BYTES}>)`;
 // iCloud Mail accepts messages up to 20 MB; attachments grow by a third when encoded.
 const MAX_FETCH_BYTES = 30 * 1024 * 1024;
 /** Most matches per folder whose dates are compared to find the newest. */
@@ -99,11 +165,30 @@ const MAX_TEXT_PER_FILE = 15_000;
 const MAX_TEXT_ALL_FILES = 45_000;
 const READABLE: AttachmentKind[] = ["pdf", "word", "excel", "powerpoint", "html", "email", "text"];
 const ALL_MAILBOXES = "*";
+/** Most messages looked at per folder when putting conversations together. */
+const MAX_HEADS = 500;
+const THREAD_LOOKBACK = 21 * 86_400_000;
+/** Most bytes read of each message in a conversation; read_message gives the whole of one. */
+const MAX_THREAD_BYTES = 3 * 1024 * 1024;
+
+/** What iCloud's own folders are for. It marks only some of them itself. */
+const ROLES: Record<string, string> = {
+  inbox: "Inbox",
+  "sent messages": "Sent",
+  sent: "Sent",
+  "deleted messages": "Trash",
+  trash: "Trash",
+  junk: "Junk",
+  spam: "Junk",
+  drafts: "Drafts",
+  archive: "Archive",
+  notes: "Notes",
+};
 
 /** Opens a session, runs `fn`, and always logs out. */
-export async function withMail<T>(cfg: MailConfig, fn: (s: MailSession) => Promise<T>): Promise<T> {
-  const client = new ImapClient(cfg.connect());
-  const session = new MailSession(client);
+export async function withMail<T>(cfg: MailConfig, fn: (s: MailSession) => Promise<T>, mode: "read" | "write" = "read"): Promise<T> {
+  const client = new ImapClient(cfg.connect(), mode);
+  const session = new MailSession(client, cfg.address);
   const timeoutMs = cfg.timeoutMs ?? 60_000;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
@@ -131,7 +216,10 @@ export class MailSession {
   private current: string | null = null;
   private mailboxCache: MailboxInfo[] | null = null;
 
-  constructor(private client: ImapClient) {}
+  constructor(
+    private client: ImapClient,
+    private address: string,
+  ) {}
 
   async listMailboxes(): Promise<MailboxInfo[]> {
     if (this.mailboxCache) return this.mailboxCache;
@@ -146,15 +234,63 @@ export class MailSession {
         ["\\sent", "\\trash", "\\junk", "\\drafts", "\\archive", "\\all", "\\flagged"].includes(f.toLowerCase()),
       );
       const raw = asText(rawName as ImapValue);
-      out.push({ name: decodeMailbox(raw), ...(special ? { special_use: special.slice(1) } : {}) });
+      const name = decodeMailbox(raw);
+      const use = special?.slice(1) ?? ROLES[name.toLowerCase()];
+      out.push({ name, ...(use ? { special_use: use } : {}) });
     }
     this.mailboxCache = out;
     return out;
   }
 
+  /** The folders with how many messages each holds and how many are unread. */
+  async countMailboxes(): Promise<MailboxInfo[]> {
+    const boxes = await this.listMailboxes();
+    const out: MailboxInfo[] = [];
+    for (const box of boxes) {
+      const counts: Partial<MailboxInfo> = {};
+      const rows = await this.client
+        .command(["STATUS ", astring(encodeMailbox(box.name)), " (MESSAGES UNSEEN)"], "STATUS")
+        .catch(ignoreRefusal);
+      for (const r of rows) {
+        const list = r.tokens.find(Array.isArray) as ImapValue[] | undefined;
+        if (asText(r.tokens[0]).toUpperCase() !== "STATUS" || !list) continue;
+        const map = pairs(list);
+        counts.total = Number(asText(map.get("MESSAGES")));
+        counts.unread = Number(asText(map.get("UNSEEN")));
+      }
+      out.push({ ...box, ...counts });
+    }
+    return out;
+  }
+
+  /** The folder's real name, from its name in any case or from what it is for ("trash", "sent"). */
+  async resolve(mailbox: string): Promise<string> {
+    if (mailbox.toUpperCase() === "INBOX") return "INBOX";
+    const boxes = await this.listMailboxes();
+    const want = mailbox.trim().toLowerCase();
+    const found =
+      boxes.find((b) => b.name === mailbox) ??
+      boxes.find((b) => b.name.toLowerCase() === want) ??
+      boxes.find((b) => b.special_use && b.special_use === ROLES[want]);
+    if (!found) throw new ImapError(`There is no folder "${mailbox}". The folders are: ${boxes.map((b) => b.name).join(", ")}.`);
+    return found.name;
+  }
+
+  private async withRole(...roles: string[]): Promise<MailboxInfo[]> {
+    return (await this.listMailboxes()).filter((b) => roles.includes(b.special_use ?? ""));
+  }
+
+  private async withoutRole(...roles: string[]): Promise<MailboxInfo[]> {
+    return (await this.listMailboxes()).filter((b) => !roles.includes(b.special_use ?? ""));
+  }
+
   /** Opens a mailbox read-only and returns its message count. */
-  async examine(mailbox: string): Promise<number> {
-    const rows = await this.client.command(["EXAMINE ", astring(encodeMailbox(mailbox))], "EXAMINE");
+  examine(mailbox: string): Promise<number> {
+    return this.open(mailbox, "EXAMINE");
+  }
+
+  private async open(mailbox: string, verb: "EXAMINE" | "SELECT"): Promise<number> {
+    const rows = await this.client.command([`${verb} `, astring(encodeMailbox(mailbox))], verb);
     this.current = mailbox;
     for (const r of rows) {
       const [n, word] = r.tokens;
@@ -163,7 +299,8 @@ export class MailSession {
     return 0;
   }
 
-  async listRecent(mailbox: string, limit: number, offset = 0): Promise<MessageSummary[]> {
+  async listRecent(name: string, limit: number, offset = 0): Promise<MessageSummary[]> {
+    const mailbox = await this.resolve(name);
     const exists = await this.examine(mailbox);
     const last = exists - offset;
     if (last < 1) return [];
@@ -175,22 +312,32 @@ export class MailSession {
   async search(c: SearchCriteria): Promise<SearchResult> {
     const limit = clamp(c.limit ?? 20, 1, 200);
     const offset = Math.max(0, Math.floor(c.offset ?? 0));
-    const mailbox = c.mailbox ?? "INBOX";
-    const mailboxes =
-      mailbox === ALL_MAILBOXES ? (await this.listMailboxes()).map((m) => m.name) : [mailbox];
+    const plan = c.query ? parseQuery(c.query) : { keys: [] as Parts };
+    if (c.mailbox && plan.mailbox) throw new ImapError("Name the folder either in `mailbox` or in the query, not both.");
+    const mailbox = c.mailbox ?? plan.mailbox;
+    const everywhere = mailbox === undefined;
+    const mailboxes = everywhere
+      ? (await this.withoutRole("Trash", "Junk", "Drafts", "Notes")).map((m) => m.name)
+      : mailbox === ALL_MAILBOXES
+        ? (await this.listMailboxes()).map((m) => m.name)
+        : [await this.resolve(mailbox)];
 
-    const parts: (string | Uint8Array)[] = [];
+    const parts: Parts = plan.keys.length ? [" ", ...plan.keys] : [];
     const add = (key: string, value: string) => parts.push(` ${key} `, astring(value));
+    let after = plan.after ?? 0;
     if (c.from) add("FROM", c.from);
     if (c.to) add("TO", c.to);
     if (c.subject) add("SUBJECT", c.subject);
     if (c.text) add("TEXT", c.text);
-    if (c.since) parts.push(` SINCE ${imapDate(c.since)}`);
+    if (c.since) {
+      const { key, exact } = sinceKey(c.since);
+      parts.push(` ${key}`);
+      after = Math.max(after, exact);
+    }
     if (c.before) parts.push(` BEFORE ${imapDate(c.before)}`);
     if (c.unread_only) parts.push(" UNSEEN");
+    if (c.has_attachment) parts.push(' HEADER Content-Type "multipart/mixed"');
     if (!parts.length) parts.push(" ALL");
-    const needsUtf8 = parts.some((p) => p instanceof Uint8Array);
-    const head = needsUtf8 ? "UID SEARCH CHARSET UTF-8" : "UID SEARCH";
 
     // First find every match and its date, then fetch headers only for the page asked for.
     // Message numbers follow the order of arrival in a folder, so in Deleted Messages the
@@ -199,15 +346,7 @@ export class MailSession {
     const found: { box: string; uid: number; time: number }[] = [];
     for (const box of mailboxes) {
       await this.examine(box);
-      const rows = await this.client.command([head, ...parts], "UID SEARCH");
-      const uids: number[] = [];
-      for (const r of rows) {
-        if (asText(r.tokens[0]).toUpperCase() !== "SEARCH") continue;
-        for (const t of r.tokens.slice(1)) {
-          const n = Number(asText(t));
-          if (Number.isInteger(n) && n > 0) uids.push(n);
-        }
-      }
+      const uids = await this.find(parts);
       total += uids.length;
       const dated = uids.sort((a, b) => b - a).slice(0, MAX_DATED);
       for (let i = 0; i < dated.length; i += FETCH_CHUNK) {
@@ -216,7 +355,9 @@ export class MailSession {
         for (const r of fetched) {
           const m = fetchMap(r);
           const uid = Number(asText(m?.get("UID")));
-          if (uid) found.push({ box, uid, time: Date.parse(internalDate(m?.get("INTERNALDATE")) ?? "") || 0 });
+          const time = Date.parse(internalDate(m?.get("INTERNALDATE")) ?? "") || 0;
+          if (uid && time < after) total--;
+          else if (uid) found.push({ box, uid, time });
         }
       }
     }
@@ -231,15 +372,320 @@ export class MailSession {
       messages.push(...(await this.parseSummaries(fetched, box)));
     }
     const end = offset + wanted.length;
+    let hidden = 0;
+    if (everywhere && offset === 0 && !after) {
+      for (const box of await this.withRole("Trash", "Junk")) {
+        await this.examine(box.name);
+        hidden += (await this.find(parts)).length;
+      }
+    }
     return {
       total_matches: total,
       next_offset: end < found.length && wanted.length ? end : null,
       messages: sortNewest(messages),
+      ...(hidden ? { also_in_trash_or_junk: hidden } : {}),
+    };
+  }
+
+  /** The uids in the open folder that match the search keys. */
+  private async find(parts: Parts): Promise<number[]> {
+    const head = parts.some((p) => p instanceof Uint8Array) ? "UID SEARCH CHARSET UTF-8" : "UID SEARCH";
+    const rows = await this.client.command([head, ...parts], "UID SEARCH");
+    return rows
+      .filter((r) => asText(r.tokens[0]).toUpperCase() === "SEARCH")
+      .flatMap((r) => r.tokens.slice(1).map((t) => Number(asText(t))))
+      .filter((n) => Number.isInteger(n) && n > 0);
+  }
+
+  // ---- conversations --------------------------------------------------------
+
+  /** The newest matches in one folder, with just the headers that conversations are made from. */
+  private async heads(box: MailboxInfo, parts: Parts): Promise<Head[]> {
+    await this.examine(box.name);
+    const uids = (await this.find(parts)).sort((a, b) => b - a).slice(0, MAX_HEADS);
+    const out: Head[] = [];
+    for (let i = 0; i < uids.length; i += FETCH_CHUNK) {
+      const rows = await this.client.command([`UID FETCH ${uids.slice(i, i + FETCH_CHUNK).join(",")} ${HEAD_ITEMS}`], "UID FETCH");
+      for (const r of rows) {
+        const m = fetchMap(r);
+        const uid = Number(asText(m?.get("UID")));
+        if (!m || !uid) continue;
+        const email = await parseHead(m);
+        const own = this.address.toLowerCase();
+        const from = addresses(email.from ? [email.from] : []);
+        const mine = box.special_use === "Sent" || box.special_use === "Drafts" || from.includes(own);
+        const people = mine
+          ? addresses([...(email.to ?? []), ...(email.cc ?? [])])
+          : [...from, ...addresses(email.replyTo ?? []), ...addresses([...(email.to ?? []), ...(email.cc ?? [])])];
+        const date = (email.date && safeIso(email.date)) || internalDate(m.get("INTERNALDATE"));
+        out.push({
+          mailbox: box.name,
+          role: box.special_use ?? "",
+          uid,
+          date,
+          time: Date.parse(date ?? "") || 0,
+          from: addr(email.from ? [email.from] : []),
+          to: addr(email.to ?? []),
+          subject: email.subject ?? "",
+          message_id: idsIn(email.messageId)[0] ?? null,
+          refs: refsOf(email),
+          mine,
+          others: [...new Set(people)].filter((a) => a !== own),
+          unread: !hasFlag(m.get("FLAGS"), "\\Seen"),
+          replied: hasFlag(m.get("FLAGS"), "\\Answered"),
+          automatic: isBulk(email) || from.some((a) => AUTOMATIC.test(a)),
+        });
+      }
+    }
+    return out;
+  }
+
+  /** Recent conversations and whose turn it is in each. */
+  async conversations(opts: { since: string; waitingOn: "you" | "them" | "any"; limit: number }): Promise<{ total: number; conversations: Conversation[]; note?: string }> {
+    const from = sinceKey(opts.since).exact || Date.parse(opts.since);
+    // Look further back than asked: a new message may answer an older one, or have a draft waiting.
+    const parts: Parts = [` ${sinceMoment(from - THREAD_LOOKBACK)}`];
+    const all: Head[] = [];
+    let cut = false;
+    // Trash counts: a conversation answered and then deleted is still answered.
+    for (const box of await this.withoutRole("Junk", "Notes")) {
+      const heads = await this.heads(box, parts);
+      cut ||= heads.length === MAX_HEADS && heads.every((h) => h.time > from);
+      all.push(...heads);
+    }
+    const picked: { c: Omit<Conversation, "last_message">; last: Head }[] = [];
+    for (const group of groupThreads(dedupe(all))) {
+      const draft = group.find((m) => m.role === "Drafts");
+      const sent = group.filter((m) => m.role !== "Drafts");
+      const last = sent[sent.length - 1];
+      if (!last || last.time < from) continue;
+      const done = last.automatic || last.replied || last.role === "Trash" || !last.others.length;
+      const waiting_on = last.mine ? (last.others.length && !last.others.every((o) => AUTOMATIC.test(o)) ? "them" : "nobody") : done ? "nobody" : "you";
+      if (opts.waitingOn !== "any" && opts.waitingOn !== waiting_on) continue;
+      picked.push({
+        c: {
+          subject: baseSubject(last.subject) || "(no subject)",
+          with: [...new Set(sent.flatMap((m) => m.others))].slice(0, 10),
+          message_count: sent.length,
+          last_date: last.date,
+          waiting_on,
+          ...(draft ? { draft: { mailbox: draft.mailbox, uid: draft.uid } } : {}),
+        },
+        last,
+      });
+    }
+    picked.sort((a, b) => b.last.time - a.last.time);
+    const shown = picked.slice(0, opts.limit);
+    const summaries = new Map<string, MessageSummary>();
+    for (const box of new Set(shown.map((p) => p.last.mailbox))) {
+      await this.examine(box);
+      const uids = shown.filter((p) => p.last.mailbox === box).map((p) => p.last.uid);
+      const rows = await this.client.command([`UID FETCH ${uids.join(",")} ${SUMMARY_ITEMS}`], "UID FETCH");
+      for (const m of await this.parseSummaries(rows, box)) summaries.set(`${box}\n${m.uid}`, m);
+    }
+    return {
+      total: picked.length,
+      conversations: shown.flatMap(({ c, last }) => {
+        const last_message = summaries.get(`${last.mailbox}\n${last.uid}`);
+        return last_message ? [{ ...c, last_message }] : [];
+      }),
+      ...(cut ? { note: `A folder holds more than ${MAX_HEADS} messages since then, so only its newest were looked at. Use a later since.` } : {}),
+    };
+  }
+
+  /** The whole conversation a message belongs to, oldest first, from every folder but Junk. */
+  async thread(name: string, uid: number, opts: { limit: number; maxChars: number }): Promise<{ subject: string; message_count: number; messages: ThreadMessage[] } | null> {
+    const mailbox = await this.resolve(name);
+    const boxes = await this.listMailboxes();
+    const [seed] = await this.heads(boxes.find((b) => b.name === mailbox) ?? { name: mailbox }, [` UID ${uid}`]);
+    if (!seed) return null;
+    const keys: Parts[] = [];
+    const base = baseSubject(seed.subject);
+    if (base) keys.push(["SUBJECT ", astring(base)]);
+    const ids = [seed.message_id, seed.refs[0], ...seed.refs.slice(-3)].filter((v): v is string => !!v);
+    for (const id of new Set(ids)) keys.push([`HEADER References ${quote(id)}`], [`HEADER Message-ID ${quote(id)}`]);
+    const any = keys.reduceRight<Parts | null>((rest, k) => (rest ? ["OR (", ...k, ") (", ...rest, ")"] : k), null);
+    // Should the server refuse to search those headers, the subject alone still finds most of it.
+    const search = (box: MailboxInfo) =>
+      this.heads(box, [" ", ...any!]).catch((err) => (base ? this.heads(box, [" SUBJECT ", astring(base)]) : Promise.reject(err)));
+
+    const found: Head[] = [seed];
+    if (any) {
+      for (const box of boxes) {
+        if (["Junk", "Notes"].includes(box.special_use ?? "") && box.name !== mailbox) continue;
+        for (const h of await search(box)) if (h.mailbox !== seed.mailbox || h.uid !== seed.uid) found.push(h);
+      }
+    }
+    const group = groupThreads(dedupe(found)).find((g) => g.includes(seed)) ?? [seed];
+    const messages: ThreadMessage[] = [];
+    for (const h of group.slice(-opts.limit)) {
+      const loaded = await this.load(h.mailbox, h.uid, MAX_THREAD_BYTES);
+      if (!loaded) continue;
+      const { email } = loaded;
+      const whole = bodyOf(email, { format: "auto", fullLinks: false }).text;
+      const text = group.length > 1 && !/^\s*fwd?:/i.test(h.subject) ? withoutQuoted(whole) : whole;
+      messages.push({
+        mailbox: h.mailbox,
+        uid: h.uid,
+        date: h.date,
+        from: h.from,
+        to: h.to,
+        cc: addr(email.cc ?? []),
+        sent_by_you: h.mine,
+        ...(h.role === "Drafts" ? { is_draft: true as const } : {}),
+        unread: h.unread,
+        body: text.slice(0, opts.maxChars),
+        body_truncated: text.length > opts.maxChars || loaded.truncated,
+        attachments: attachmentsOf(email)
+          .filter((a) => !a.inline)
+          .map(({ index, filename, mime_type, size_bytes }) => ({ index, filename, mime_type, size_bytes })),
+      });
+    }
+    return { subject: base || "(no subject)", message_count: group.length, messages };
+  }
+
+  // ---- changing mail (write sessions only) -----------------------------------
+
+  /** Which of these uids exist in the open folder. */
+  private async present(uids: number[]): Promise<Map<number, ImapValue | undefined>> {
+    const rows = await this.client.command([`UID FETCH ${uids.join(",")} (UID FLAGS)`], "UID FETCH");
+    const out = new Map<number, ImapValue | undefined>();
+    for (const r of rows) {
+      const m = fetchMap(r);
+      const uid = Number(asText(m?.get("UID")));
+      if (uids.includes(uid)) out.set(uid, m?.get("FLAGS"));
+    }
+    return out;
+  }
+
+  private async capable(name: string): Promise<boolean> {
+    const rows = await this.client.command(["CAPABILITY"], "CAPABILITY");
+    return rows.some((r) => r.tokens.some((t) => asText(t).toUpperCase() === name));
+  }
+
+  /** Sets or clears flags and returns how the messages now stand. */
+  async setFlags(name: string, uids: number[], change: { read?: boolean; flagged?: boolean; replied?: true; forwarded?: true }) {
+    const mailbox = await this.resolve(name);
+    await this.open(mailbox, "SELECT");
+    const before = await this.present(uids);
+    const set = [...before.keys()].join(",");
+    const store = async (flag: string, on: boolean | undefined) => {
+      if (set && on !== undefined) await this.client.command([`UID STORE ${set} ${on ? "+" : "-"}FLAGS.SILENT (${flag})`], "UID STORE");
+    };
+    await store("\\Seen", change.read);
+    await store("\\Flagged", change.flagged);
+    await store("\\Answered", change.replied);
+    await store("$Forwarded", change.forwarded);
+    const after = set ? await this.present([...before.keys()]) : before;
+    return {
+      mailbox,
+      messages: [...after].map(([uid, flags]) => ({ uid, unread: !hasFlag(flags, "\\Seen"), flagged: hasFlag(flags, "\\Flagged") })),
+      ...notFound(uids, before),
+    };
+  }
+
+  /** Marks the message with this Message-ID as answered, wherever it is. */
+  async markReplied(messageId: string): Promise<void> {
+    for (const box of await this.withoutRole("Junk", "Notes", "Drafts", "Sent")) {
+      await this.examine(box.name);
+      const [uid] = await this.find([` HEADER Message-ID ${quote(messageId)}`]);
+      if (uid) {
+        await this.setFlags(box.name, [uid], { replied: true });
+        return;
+      }
+    }
+  }
+
+  /** Moves messages to another folder. They get new uids there, which are returned when the server says. */
+  async move(name: string, uids: number[], to: string) {
+    const mailbox = await this.resolve(name);
+    const target = await this.resolve(to);
+    if (mailbox === target) throw new ImapError(`Those messages are already in ${target}.`);
+    await this.open(mailbox, "SELECT");
+    const before = await this.present(uids);
+    const set = [...before.keys()].join(",");
+    let moved = new Map<number, number>();
+    if (set) {
+      const dest = astring(encodeMailbox(target));
+      if (await this.capable("MOVE")) {
+        const { untagged, ok } = await this.client.run([`UID MOVE ${set} `, dest], "UID MOVE");
+        moved = copyUids([ok, ...untagged.map((u) => u.text)]);
+      } else if (await this.capable("UIDPLUS")) {
+        const { ok } = await this.client.run([`UID COPY ${set} `, dest], "UID COPY");
+        moved = copyUids([ok]);
+        await this.client.command([`UID STORE ${set} +FLAGS.SILENT (\\Deleted)`], "UID STORE");
+        await this.client.command([`UID EXPUNGE ${set}`], "UID EXPUNGE");
+      } else {
+        throw new ImapError("This server cannot move single messages safely, so nothing was moved.");
+      }
+    }
+    return {
+      from: mailbox,
+      to: target,
+      moved: [...before.keys()].map((uid) => ({ uid, ...(moved.has(uid) ? { new_uid: moved.get(uid) } : {}) })),
+      ...notFound(uids, before),
+    };
+  }
+
+  async trash(name: string, uids: number[]) {
+    return this.move(name, uids, await this.folderFor("Trash"));
+  }
+
+  async createMailbox(name: string) {
+    const clean = name.trim();
+    if (!clean || /[\r\n\0*%"\\]/.test(clean)) throw new ImapError("That folder name can't be used.");
+    if ((await this.listMailboxes()).some((b) => b.name.toLowerCase() === clean.toLowerCase())) throw new ImapError(`There is already a folder "${clean}".`);
+    await this.client.command(["CREATE ", astring(encodeMailbox(clean))], "CREATE");
+    this.mailboxCache = null;
+    return { created: clean };
+  }
+
+  private async folderFor(role: "Trash" | "Sent" | "Drafts"): Promise<string> {
+    const [box] = await this.withRole(role);
+    if (!box) throw new ImapError(`iCloud Mail shows no ${role} folder.`);
+    return box.name;
+  }
+
+  /** Files a message in Drafts or Sent and returns where it went. */
+  async file(role: "Sent" | "Drafts", raw: Uint8Array, messageId: string): Promise<{ mailbox: string; uid: number | null }> {
+    const mailbox = await this.folderFor(role);
+    const byId = async () => {
+      await this.examine(mailbox);
+      return (await this.find([` HEADER Message-ID ${quote(messageId)}`]))[0] ?? null;
+    };
+    // Some servers file sent mail themselves, so look before adding a second copy.
+    if (role === "Sent") {
+      const there = await byId();
+      if (there) return { mailbox, uid: there };
+    }
+    const flags = role === "Drafts" ? "(\\Draft \\Seen)" : "(\\Seen)";
+    const { ok } = await this.client.run(["APPEND ", astring(encodeMailbox(mailbox)), ` ${flags} `, raw], "APPEND");
+    const uid = Number(/\[APPENDUID \d+ (\d+)\]/i.exec(ok)?.[1]) || (await byId());
+    return { mailbox, uid };
+  }
+
+  /** The original message behind a reply or a forward, or the draft about to be sent. */
+  async original(name: string, uid: number): Promise<{ mailbox: string; role: string; raw: Uint8Array; email: Email; text: string; mine: boolean; files: AttachmentContent[] } | null> {
+    const mailbox = await this.resolve(name);
+    const loaded = await this.load(mailbox, uid);
+    if (!loaded) return null;
+    if (loaded.truncated) throw new ImapError("That message is too large to reply to, forward or send from here.");
+    const role = (await this.listMailboxes()).find((b) => b.name === mailbox)?.special_use ?? "";
+    const { email, raw } = loaded;
+    const from = addresses(email.from ? [email.from] : []);
+    return {
+      mailbox,
+      role,
+      raw,
+      email,
+      text: bodyOf(email, { format: "auto", fullLinks: true }).text,
+      mine: role === "Sent" || from.includes(this.address.toLowerCase()),
+      files: attachmentsOf(email),
     };
   }
 
   /** Fetches and parses one whole message, without marking it as read. */
-  private async load(mailbox: string, uid: number) {
+  private async load(mailbox: string, uid: number, maxBytes = MAX_FETCH_BYTES) {
     await this.examine(mailbox);
     const sizeRows = await this.client.command(
       [`UID FETCH ${uid} (UID FLAGS INTERNALDATE RFC822.SIZE)`],
@@ -248,16 +694,17 @@ export class MailSession {
     const meta = sizeRows.map(fetchMap).find((m) => m && Number(asText(m.get("UID"))) === uid);
     if (!meta) return null;
     const size = Number(asText(meta.get("RFC822.SIZE"))) || 0;
-    const truncated = size > MAX_FETCH_BYTES;
-    const item = truncated ? `BODY.PEEK[]<0.${MAX_FETCH_BYTES}>` : "BODY.PEEK[]";
+    const truncated = size > maxBytes;
+    const item = truncated ? `BODY.PEEK[]<0.${maxBytes}>` : "BODY.PEEK[]";
     const bodyRows = await this.client.command([`UID FETCH ${uid} (UID ${item})`], "UID FETCH");
     const map = bodyRows.map(fetchMap).find((m) => m && Number(asText(m.get("UID"))) === uid);
     const raw = map ? findBody(map) : null;
     if (!raw) return null;
-    return { meta, size, truncated, email: await PostalMime.parse(raw) };
+    return { meta, size, truncated, raw, email: await PostalMime.parse(raw) };
   }
 
-  async read(mailbox: string, uid: number, opts: ReadOptions): Promise<MessageDetail | null> {
+  async read(name: string, uid: number, opts: ReadOptions): Promise<MessageDetail | null> {
+    const mailbox = await this.resolve(name);
     const loaded = await this.load(mailbox, uid);
     if (!loaded) return null;
     const { meta, size, truncated, email } = loaded;
@@ -275,7 +722,10 @@ export class MailSession {
       reply_to: addr(email.replyTo ?? []),
       subject: email.subject ?? "",
       message_id: email.messageId ?? null,
-      unread: !hasSeen(meta.get("FLAGS")),
+      in_reply_to: email.inReplyTo ?? null,
+      unread: !hasFlag(meta.get("FLAGS"), "\\Seen"),
+      flagged: hasFlag(meta.get("FLAGS"), "\\Flagged"),
+      replied: hasFlag(meta.get("FLAGS"), "\\Answered"),
       size_bytes: size || null,
       body: part,
       body_format: format,
@@ -288,8 +738,8 @@ export class MailSession {
   }
 
   /** One attachment with its bytes; null when the message or the attachment does not exist. */
-  async attachment(mailbox: string, uid: number, index: number): Promise<AttachmentContent | null> {
-    const loaded = await this.load(mailbox, uid);
+  async attachment(name: string, uid: number, index: number): Promise<AttachmentContent | null> {
+    const loaded = await this.load(await this.resolve(name), uid);
     return loaded ? (attachmentsOf(loaded.email)[index] ?? null) : null;
   }
 
@@ -300,31 +750,26 @@ export class MailSession {
       if (!m) continue;
       const uid = Number(asText(m.get("UID")));
       if (!uid) continue;
-      const header = findBody(m);
-      let from = "";
-      let to = "";
-      let subject = "";
-      let date: string | null = null;
-      if (header) {
-        // A header block ends with an empty line; add one so the parser sees a complete message.
-        const withEnd = new Uint8Array(header.byteLength + 2);
-        withEnd.set(header);
-        withEnd.set([13, 10], header.byteLength);
-        const email = await PostalMime.parse(withEnd);
-        from = addr(email.from ? [email.from] : []);
-        to = addr(email.to ?? []);
-        subject = email.subject ?? "";
-        date = email.date ? safeIso(email.date) : null;
-      }
+      const email = await parseHead(m);
+      const structure = m.get("BODYSTRUCTURE");
+      const files = Array.isArray(structure) ? fileNames(structure) : [];
+      const cc = addr(email.cc ?? []);
+      const snippet = snippetOf(email);
       out.push({
         mailbox,
         uid,
-        date: date ?? internalDate(m.get("INTERNALDATE")),
-        from,
-        to,
-        subject,
-        unread: !hasSeen(m.get("FLAGS")),
+        date: (email.date && safeIso(email.date)) || internalDate(m.get("INTERNALDATE")),
+        from: addr(email.from ? [email.from] : []),
+        to: addr(email.to ?? []),
+        ...(cc ? { cc } : {}),
+        subject: email.subject ?? "",
+        unread: !hasFlag(m.get("FLAGS"), "\\Seen"),
+        flagged: hasFlag(m.get("FLAGS"), "\\Flagged"),
+        replied: hasFlag(m.get("FLAGS"), "\\Answered"),
+        ...(isBulk(email) ? { bulk: true } : {}),
         size_bytes: Number(asText(m.get("RFC822.SIZE"))) || null,
+        ...(files.length ? { attachments: files } : {}),
+        ...(snippet ? { snippet } : {}),
       });
     }
     return out;
@@ -337,6 +782,10 @@ export class MailSession {
 export function fetchMap(r: { tokens: ImapValue[] }): Map<string, ImapValue> | null {
   const [, word, list] = r.tokens;
   if (asText(word).toUpperCase() !== "FETCH" || !Array.isArray(list)) return null;
+  return pairs(list);
+}
+
+function pairs(list: ImapValue[]): Map<string, ImapValue> {
   const m = new Map<string, ImapValue>();
   for (let i = 0; i + 1 < list.length; i += 2) {
     m.set(asText(list[i]).toUpperCase(), list[i + 1]);
@@ -344,9 +793,9 @@ export function fetchMap(r: { tokens: ImapValue[] }): Map<string, ImapValue> | n
   return m;
 }
 
-function findBody(m: Map<string, ImapValue>): Uint8Array | null {
+function findBody(m: Map<string, ImapValue>, prefix = "BODY["): Uint8Array | null {
   for (const [k, v] of m) {
-    if (k.startsWith("BODY[")) {
+    if (k.startsWith(prefix)) {
       if (v instanceof Uint8Array) return v;
       if (typeof v === "string") return new TextEncoder().encode(v);
     }
@@ -354,33 +803,150 @@ function findBody(m: Map<string, ImapValue>): Uint8Array | null {
   return null;
 }
 
-function hasSeen(flags: ImapValue | undefined): boolean {
-  return Array.isArray(flags) && flags.some((f) => asText(f).toLowerCase() === "\\seen");
+/** The fetched headers, with the start of the body when that was fetched too. */
+async function parseHead(m: Map<string, ImapValue>): Promise<Email> {
+  const head = findBody(m, "BODY[HEADER") ?? new Uint8Array();
+  const text = findBody(m, "BODY[TEXT]") ?? new Uint8Array();
+  // A header block should end with an empty line; make sure of it so the parser sees where the body starts.
+  const ended = head.byteLength >= 4 && new TextDecoder("latin1").decode(head.subarray(-4)) === "\r\n\r\n";
+  const gap = ended ? 0 : 2;
+  const whole = new Uint8Array(head.byteLength + gap + text.byteLength);
+  whole.set(head);
+  if (gap) whole.set([13, 10], head.byteLength);
+  whole.set(text, head.byteLength + gap);
+  return PostalMime.parse(whole);
+}
+
+function snippetOf(email: Email): string {
+  const plain = tidy(email.text ?? "");
+  const html = email.html ? htmlToText(email.html) : "";
+  const text = shortenLinks(plain.length < 80 && html.length > plain.length ? html : plain || html).replace(/\s+/g, " ").trim();
+  return text.length > SNIPPET_CHARS ? `${text.slice(0, SNIPPET_CHARS)}…` : text;
+}
+
+/** Names of the files in a BODYSTRUCTURE: parts sent as attachments, not pictures inside the text. */
+export function fileNames(node: ImapValue[]): string[] {
+  const out: string[] = [];
+  const nameIn = (params: ImapValue | undefined): string | null => {
+    if (!Array.isArray(params)) return null;
+    for (let i = 0; i + 1 < params.length; i += 2) {
+      const key = asText(params[i]).toLowerCase();
+      if (/^(file)?name\*?$/.test(key)) return decodeName(asText(params[i + 1]));
+    }
+    return null;
+  };
+  const walk = (n: ImapValue[]) => {
+    if (Array.isArray(n[0])) {
+      for (const c of n) if (Array.isArray(c) && (Array.isArray(c[0]) || typeof c[1] === "string")) walk(c);
+      return;
+    }
+    const disposition = n.slice(3).find((v) => Array.isArray(v) && /^(attachment|inline)$/i.test(asText(v[0]))) as ImapValue[] | undefined;
+    const kind = asText(disposition?.[0]).toLowerCase();
+    const type = asText(n[0]).toLowerCase();
+    const name = nameIn(disposition?.[1]) ?? nameIn(n[2]);
+    if (kind === "attachment" || (name && kind !== "inline" && type !== "text")) out.push(name ?? `${type}/${asText(n[1]).toLowerCase()}`);
+  };
+  walk(node);
+  return out;
+}
+
+function decodeName(s: string): string {
+  const ext = /^[\w-]+'[^']*'(.*)$/.exec(s);
+  if (ext) {
+    try {
+      return decodeURIComponent(ext[1]);
+    } catch {
+      return ext[1];
+    }
+  }
+  return s.includes("=?") ? decodeWords(s) : s;
+}
+
+function hasFlag(flags: ImapValue | undefined, flag: string): boolean {
+  return Array.isArray(flags) && flags.some((f) => asText(f).toLowerCase() === flag.toLowerCase());
+}
+
+/** Senders nobody answers. */
+const AUTOMATIC = /^(?:no[._-]?reply|do[._-]?not[._-]?reply|noreply|donotreply|mailer-daemon|postmaster|notifications?|alerts?)\b|[._+-]no[._-]?reply@/i;
+
+function isBulk(email: Email): boolean {
+  return (email.headers ?? []).some(
+    ({ key, value }) =>
+      key === "list-unsubscribe" ||
+      key === "list-id" ||
+      (key === "precedence" && /bulk|list|junk/i.test(value)) ||
+      (key === "auto-submitted" && !/^\s*no\b/i.test(value)),
+  );
+}
+
+/** The ids a message answers, oldest first. */
+export function refsOf(email: Email): string[] {
+  return [...new Set([...idsIn(email.references), ...idsIn(email.inReplyTo)])];
+}
+
+/** The same message can be in two folders, such as Sent and Inbox: keep the copy that isn't in Trash. */
+function dedupe(list: Head[]): Head[] {
+  const best = new Map<string, Head>();
+  for (const h of list) {
+    const key = h.message_id ?? `${h.mailbox}\n${h.uid}`;
+    const old = best.get(key);
+    if (!old || (old.role === "Trash" && h.role !== "Trash")) best.set(key, h);
+  }
+  return [...best.values()];
+}
+
+function notFound(uids: number[], present: Map<number, unknown>) {
+  const missing = uids.filter((u) => !present.has(u));
+  return missing.length ? { not_found: missing } : {};
+}
+
+/** Old uid to new uid, from the server's COPYUID code. */
+export function copyUids(texts: string[]): Map<number, number> {
+  const expand = (set: string) =>
+    set.split(",").flatMap((r) => {
+      const [a, b = a] = r.split(":").map(Number);
+      const [lo, hi] = a <= b ? [a, b] : [b, a];
+      return hi - lo > 5000 ? [] : Array.from({ length: hi - lo + 1 }, (_, i) => lo + i);
+    });
+  const out = new Map<number, number>();
+  for (const t of texts) {
+    const m = /\[COPYUID \d+ ([\d:,]+) ([\d:,]+)\]/i.exec(t);
+    if (!m) continue;
+    const [from, to] = [expand(m[1]), expand(m[2])];
+    if (from.length === to.length) from.forEach((uid, i) => out.set(uid, to[i]));
+  }
+  return out;
+}
+
+function ignoreRefusal(err: unknown): [] {
+  // The server said no to this one command; a lost connection still has to surface.
+  if (err instanceof ImapError && /^(NO|BAD)\b/.test(err.message)) return [];
+  throw err;
+}
+
+/** A search key for a day, or for an exact moment that the caller must also check. */
+function sinceKey(since: string): { key: string; exact: number } {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(since)) return { key: `SINCE ${imapDate(since)}`, exact: 0 };
+  const exact = Date.parse(since);
+  if (Number.isNaN(exact)) throw new ImapError(`"${since}" is not a date or a date and time.`);
+  return { key: sinceMoment(exact), exact };
 }
 
 type Addr = { name?: string; address?: string; group?: Addr[] };
+const flatten = (list: Addr[]): Addr[] => list.flatMap((a) => a.group ?? [a]);
+
+export function addresses(list: Addr[]): string[] {
+  return flatten(list).flatMap((a) => (a.address ? [a.address.toLowerCase()] : []));
+}
+
 function addr(list: Addr[]): string {
-  const flat: Addr[] = [];
-  for (const a of list) {
-    if (a.group) flat.push(...a.group);
-    else flat.push(a);
-  }
-  return flat
+  return flatten(list)
     .map((a) => (a.name && a.address ? `${a.name} <${a.address}>` : a.address || a.name || ""))
     .filter(Boolean)
     .join(", ");
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
-export function imapDate(iso: string): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
-  if (!m) throw new ImapError(`Dates must look like 2026-12-31, got "${iso}"`);
-  const month = Number(m[2]);
-  const day = Number(m[3]);
-  if (month < 1 || month > 12 || day < 1 || day > 31) throw new ImapError(`Invalid date "${iso}"`);
-  return `${day}-${MONTHS[month - 1]}-${m[1]}`;
-}
 
 function internalDate(v: ImapValue | undefined): string | null {
   const s = asText(v);
@@ -421,6 +987,7 @@ function attachmentsOf(email: Email): AttachmentContent[] {
       size_bytes: bytes.byteLength,
       kind: kindOf(filename, a.mimeType, bytes),
       inline: a.disposition === "inline" || a.related === true,
+      ...(a.contentId ? { content_id: a.contentId } : {}),
       bytes,
     };
   });
@@ -429,7 +996,7 @@ function attachmentsOf(email: Email): AttachmentContent[] {
 async function describeAttachments(files: AttachmentContent[], withText: boolean): Promise<AttachmentInfo[]> {
   const out: AttachmentInfo[] = [];
   let left = MAX_TEXT_ALL_FILES;
-  for (const { bytes, ...info } of files) {
+  for (const { bytes, content_id: _id, ...info } of files) {
     if (withText && READABLE.includes(info.kind)) {
       try {
         const { text, note } = await attachmentText(info.kind, bytes);
@@ -448,7 +1015,7 @@ async function describeAttachments(files: AttachmentContent[], withText: boolean
   return out;
 }
 
-function bodyOf(email: Email, opts: ReadOptions): { text: string; format: MessageDetail["body_format"] } {
+function bodyOf(email: Email, opts: Pick<ReadOptions, "format" | "fullLinks">): { text: string; format: MessageDetail["body_format"] } {
   const links = (s: string) => (opts.fullLinks ? s : shortenLinks(s));
   if (opts.format === "html") return { text: email.html ?? "", format: email.html ? "html" : "none" };
   const plain = email.text ? links(tidy(email.text)) : "";

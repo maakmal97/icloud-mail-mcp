@@ -5,6 +5,8 @@ export function htmlToText(html: string): string {
   let s = html;
   s = s.replace(/<!--[\s\S]*?-->/g, "");
   s = s.replace(/<(style|script|head)\b[\s\S]*?<\/\1\s*>/gi, "");
+  // The start of a long message can stop inside one of these, or inside a tag.
+  s = s.replace(/<(style|script)\b[\s\S]*$/i, "").replace(/<!--[\s\S]*$/, "").replace(/<[a-z/][^<>]*$/i, "");
   s = s.replace(/<img\b[^>]*>/gi, (tag) => {
     const alt = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
     const text = (alt?.[1] ?? alt?.[2] ?? "").trim();

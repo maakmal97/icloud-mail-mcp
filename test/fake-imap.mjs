@@ -1,8 +1,9 @@
-// A tiny scripted IMAP server for local tests. Plain TCP, read-only behaviour,
-// logs every command so tests can assert nothing writes.
+// A small stand-in for iCloud Mail: IMAP on plain TCP with folders that really change, and SMTP
+// with real STARTTLS. Every IMAP command is logged so tests can assert what was and wasn't sent.
 import net from "node:net";
 import fs from "node:fs";
-import { richMessage } from "./fixtures.mjs";
+import tls from "node:tls";
+import { conversation, richMessage } from "./fixtures.mjs";
 
 const PORT = Number(process.env.FAKE_IMAP_PORT || 1143);
 const LOG = process.env.FAKE_IMAP_LOG || "/tmp/fake-imap.log";
@@ -10,7 +11,10 @@ const USER = "test@example.com";
 const PASS = "test-app-password";
 
 const crlf = (s) => s.replace(/\r?\n/g, "\r\n");
-const MESSAGES = {
+const SMTP_PORT = Number(process.env.FAKE_SMTP_PORT || 1587);
+const SMTP_LOG = process.env.FAKE_SMTP_LOG || "/tmp/fake-smtp.json";
+
+const seedMail = () => ({
   INBOX: [
     { uid: 101, flags: "\\Seen", date: "01-Dec-2026 09:00:00 +0800", raw: crlf(`From: Hotel Majestic <billing@majestic.example>
 To: Owner <test@example.com>
@@ -70,142 +74,319 @@ Date: Thu, 02 Jul 2026 10:00:00 +0800
 Hello.
 `) },
   ],
+  "Sent Messages": conversation.sent.map(plain),
+  Drafts: [],
+  Archive: [],
+  Junk: [],
+});
+const plain = (m) => ({ ...m, raw: crlf(m.raw) });
+const withInbox = () => {
+  const mail = seedMail();
+  mail.INBOX.unshift(...conversation.inbox.map(plain));
+  mail["Deleted Messages"].push(...conversation.trash.map(plain));
+  return mail;
 };
 
-function log(line) {
-  fs.appendFileSync(LOG, line + "\n");
+
+let mail = withInbox();
+let caps = "IMAP4rev1 MOVE UIDPLUS";
+const nextUid = {};
+const uidFor = (box) => (nextUid[box] = Math.max(nextUid[box] ?? 0, ...mail[box].map((m) => m.uid), 1000) + 1);
+
+const log = (line) => fs.appendFileSync(LOG, line + "\n");
+
+// ---- commands ---------------------------------------------------------------
+
+/** Atoms are strings; quoted strings and literals are { s }; brackets are arrays. */
+function tokens(segments) {
+  const items = segments.flatMap((x) => (typeof x === "string" ? [...x] : [x]));
+  let i = 0;
+  const list = () => {
+    const out = [];
+    while (i < items.length) {
+      const c = items[i];
+      if (typeof c === "object") { out.push(c); i++; }
+      else if (c === " ") i++;
+      else if (c === "(") { i++; out.push(list()); }
+      else if (c === ")") { i++; return out; }
+      else if (c === '"') {
+        let s = "";
+        for (i++; items[i] !== '"'; i++) { if (items[i] === "\\") i++; s += items[i]; }
+        i++;
+        out.push({ s });
+      } else {
+        let s = "";
+        let depth = 0;
+        for (; i < items.length && typeof items[i] === "string"; i++) {
+          if (!depth && " ()".includes(items[i])) break;
+          if (items[i] === "[") depth++;
+          if (items[i] === "]") depth--;
+          s += items[i];
+        }
+        out.push(s);
+      }
+    }
+    return out;
+  };
+  return list();
+}
+const str = (t) => (typeof t === "object" ? t.s : t);
+const utf8 = (t) => Buffer.from(str(t), "latin1").toString("utf8").toLowerCase();
+
+const unfolded = (raw) => raw.split("\r\n\r\n")[0].replace(/\r\n[ \t]+/g, " ").split("\r\n");
+const field = (raw, name) => unfolded(raw).filter((l) => l.toLowerCase().startsWith(`${name.toLowerCase()}:`)).map((l) => l.slice(name.length + 1).trim()).join(" ");
+const words = (v) => v.replace(/=\?utf-8\?([bq])\?([^?]*)\?=/gi, (_m, e, t) => (e.toLowerCase() === "b" ? Buffer.from(t, "base64") : Buffer.from(t.replace(/_/g, " ").replace(/=([0-9A-F]{2})/gi, (_x, h) => String.fromCharCode(parseInt(h, 16))), "latin1")).toString("utf8")).toLowerCase();
+const day = (d) => Date.parse(`${d.replace(/^(\d+)-(\w+)-(\d+).*/, "$1 $2 $3")} UTC`);
+
+function matcher(t) {
+  let i = 0;
+  const one = () => {
+    const k = t[i++];
+    if (Array.isArray(k)) return matcher(k);
+    const has = (name) => { const v = utf8(t[i++]); return (m) => words(field(m.raw, name)).includes(v); };
+    const flag = (f, on) => (m) => m.flags.includes(f) === on;
+    switch (k.toUpperCase()) {
+      case "ALL": return () => true;
+      case "OR": { const a = one(); const b = one(); return (m) => a(m) || b(m); }
+      case "NOT": { const a = one(); return (m) => !a(m); }
+      case "FROM": case "TO": case "CC": case "BCC": case "SUBJECT": return has(k);
+      case "HEADER": return has(str(t[i++]));
+      case "TEXT": case "BODY": { const v = utf8(t[i++]); return (m) => (words(m.raw) + m.raw.toLowerCase()).includes(v); }
+      case "SINCE": { const v = day(t[i++]); return (m) => day(m.date) >= v; }
+      case "BEFORE": { const v = day(t[i++]); return (m) => day(m.date) < v; }
+      case "LARGER": { const v = Number(t[i++]); return (m) => m.raw.length > v; }
+      case "SMALLER": { const v = Number(t[i++]); return (m) => m.raw.length < v; }
+      case "UID": { const v = String(t[i++]).split(",").map(Number); return (m) => v.includes(m.uid); }
+      case "SEEN": return flag("\\Seen", true);
+      case "UNSEEN": return flag("\\Seen", false);
+      case "FLAGGED": return flag("\\Flagged", true);
+      case "ANSWERED": return flag("\\Answered", true);
+      case "UNANSWERED": return flag("\\Answered", false);
+      default: throw new Error(`BAD search key ${k}`);
+    }
+  };
+  const all = [];
+  while (i < t.length) all.push(one());
+  return (m) => all.every((f) => f(m));
 }
 
-function headerFields(raw, fields) {
-  const head = raw.split("\r\n\r\n")[0].split("\r\n");
-  const out = [];
-  let keep = false;
-  for (const l of head) {
-    if (/^\s/.test(l)) { if (keep) out.push(l); continue; }
-    const name = l.split(":")[0].toUpperCase();
-    keep = fields.includes(name);
-    if (keep) out.push(l);
+/** Just enough BODYSTRUCTURE: types, names and dispositions, nested as the message is. */
+function structure(raw) {
+  const type = field(raw, "Content-Type") || "text/plain";
+  const [, main, sub] = /^([\w-]+)\/([\w.+-]+)/.exec(type);
+  const boundary = /boundary="([^"]+)"/.exec(type)?.[1];
+  if (main === "multipart" && boundary) {
+    const parts = raw.slice(raw.indexOf("\r\n\r\n") + 2).split(`\r\n--${boundary}`).slice(1).filter((p) => !p.startsWith("--"));
+    return `(${parts.map((p) => structure(p.slice(2))).join("")} "${sub}" ("BOUNDARY" "${boundary}") NIL NIL)`;
   }
-  return out.join("\r\n") + "\r\n\r\n";
+  const disposition = field(raw, "Content-Disposition");
+  const param = (v, n) => { const m = new RegExp(`${n}="([^"]+)"`).exec(v); return m ? `("${n.toUpperCase()}" "${m[1]}")` : "NIL"; };
+  const d = disposition ? `("${disposition.split(";")[0]}" ${param(disposition, "filename")})` : "NIL";
+  return `("${main}" "${sub}" ${param(type, "name")} NIL NIL "7BIT" ${raw.length}${main === "text" ? " 1" : ""} NIL ${d} NIL)`;
 }
 
 function fetchItems(msg, seq, spec) {
-  const parts = [];
-  const lits = [];
-  const s = spec.toUpperCase();
-  parts.push(`UID ${msg.uid}`);
-  if (s.includes("FLAGS")) parts.push(`FLAGS (${msg.flags})`);
-  if (s.includes("INTERNALDATE")) parts.push(`INTERNALDATE "${msg.date}"`);
-  if (s.includes("RFC822.SIZE")) parts.push(`RFC822.SIZE ${Buffer.byteLength(msg.raw)}`);
-  const hf = /BODY\.PEEK\[HEADER\.FIELDS \(([^)]*)\)\]/.exec(s);
+  const parts = [`UID ${msg.uid}`];
+  const lit = (name, v) => parts.push(`${name} {${Buffer.byteLength(v)}}\r\n${v}`);
+  if (spec.includes("FLAGS")) parts.push(`FLAGS (${msg.flags})`);
+  if (spec.includes("INTERNALDATE")) parts.push(`INTERNALDATE "${msg.date}"`);
+  if (spec.includes("RFC822.SIZE")) parts.push(`RFC822.SIZE ${Buffer.byteLength(msg.raw)}`);
+  if (spec.includes("BODYSTRUCTURE")) parts.push(`BODYSTRUCTURE ${structure(msg.raw)}`);
+  const hf = /BODY\.PEEK\[HEADER\.FIELDS \(([^)]*)\)\]/.exec(spec);
   if (hf) {
-    const fields = hf[1].split(" ");
-    const h = headerFields(msg.raw, fields);
-    parts.push(`BODY[HEADER.FIELDS (${hf[1]})] {${Buffer.byteLength(h)}}\r\n${h}`);
-  } else if (/BODY\.PEEK\[\]/.test(s)) {
-    parts.push(`BODY[] {${Buffer.byteLength(msg.raw)}}\r\n${msg.raw}`);
+    const want = hf[1].split(" ");
+    const lines = msg.raw.split("\r\n\r\n")[0].split(/\r\n(?![ \t])/).filter((l) => want.includes(l.split(":")[0].toUpperCase()));
+    lit(`BODY[HEADER.FIELDS (${hf[1]})]`, `${lines.join("\r\n")}\r\n\r\n`);
   }
+  const text = /BODY\.PEEK\[TEXT\]<0\.(\d+)>/.exec(spec);
+  if (text) lit("BODY[TEXT]<0>", Buffer.from(msg.raw.slice(msg.raw.indexOf("\r\n\r\n") + 4)).subarray(0, Number(text[1])).toString("latin1").replace(/[^\x00-\x7f]/g, "?"));
+  if (/BODY\.PEEK\[\]/.test(spec)) lit("BODY[]", msg.raw);
   return `* ${seq} FETCH (${parts.join(" ")})\r\n`;
 }
 
 const server = net.createServer((sock) => {
-  let buf = "";
+  let buf = Buffer.alloc(0);
+  let segments = [];
+  let need = 0;
   let selected = null;
+  let writable = false;
   let authed = false;
-  let pendingLiteral = null; // {needed, tagLine}
   sock.write("* OK [CAPABILITY IMAP4rev1] fake ready\r\n");
 
-  function handle(line) {
-    const m = /^(\S+) (.*)$/.exec(line);
-    if (!m) return;
-    const [, tag, rest] = m;
-    const upper = rest.toUpperCase();
-    log(upper.startsWith("LOGIN") ? "LOGIN ***" : rest);
+  function handle(segs) {
+    const [tag, first, ...more] = tokens(segs);
+    const uid = first?.toUpperCase() === "UID";
+    const verb = uid ? `UID ${more.shift().toUpperCase()}` : first?.toUpperCase();
+    const shown = segs.map((x) => (typeof x === "string" ? x : `{${x.s.length}}`)).join("").slice(tag.length + 1);
+    log(verb === "LOGIN" ? "LOGIN ***" : shown);
+    const say = (t) => sock.write(`* ${t}\r\n`);
     const ok = (t = "done") => sock.write(`${tag} OK ${t}\r\n`);
     const no = (t) => sock.write(`${tag} NO ${t}\r\n`);
-    if (upper.startsWith("LOGIN")) {
-      const q = [...rest.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((x) => x[1]);
-      if (q[0] === USER && q[1] === PASS) { authed = true; return ok("LOGIN completed"); }
+    const boxOf = (t) => (str(t).toUpperCase() === "INBOX" ? "INBOX" : str(t));
+    const picked = () => { const want = more[0].split(",").map(Number); return mail[selected].filter((m) => want.includes(m.uid)); };
+    const copyTo = (msgs, box) => {
+      const pairs = msgs.map((m) => { const n = uidFor(box); mail[box].push({ ...m, uid: n }); return [m.uid, n]; });
+      return `[COPYUID 1 ${pairs.map((p) => p[0]).join(",")} ${pairs.length > 1 ? `${pairs[0][1]}:${pairs.at(-1)[1]}` : pairs[0][1]}]`;
+    };
+
+    // Two commands for the tests themselves.
+    if (verb === "XRESET") { mail = withInbox(); caps = "IMAP4rev1 MOVE UIDPLUS"; return ok(); }
+    if (verb === "XCAPS") { caps = more.join(" "); return ok(); }
+
+    if (verb === "LOGIN") {
+      if (str(more[0]) === USER && str(more[1]) === PASS) { authed = true; return ok("LOGIN completed"); }
       return no("[AUTHENTICATIONFAILED] Authentication failed.");
     }
-    if (upper === "LOGOUT") { sock.write("* BYE\r\n"); ok(); return sock.end(); }
+    if (verb === "LOGOUT") { say("BYE"); ok(); return sock.end(); }
     if (!authed) return sock.write(`${tag} BAD not authenticated\r\n`);
-    if (upper.startsWith("LIST")) {
-      sock.write('* LIST (\\HasNoChildren) "/" "INBOX"\r\n');
-      sock.write('* LIST (\\HasNoChildren \\Trash) "/" "Deleted Messages"\r\n');
-      sock.write('* LIST (\\Noselect \\HasChildren) "/" "Parent"\r\n');
-      sock.write('* LIST (\\HasNoChildren) "/" "R&AOk-sum&AOk-"\r\n');
-      return ok();
-    }
-    if (upper.startsWith("EXAMINE")) {
-      const name = rest.slice(8).replace(/^"|"$/g, "");
-      const box = name.toUpperCase() === "INBOX" ? "INBOX" : name;
-      selected = MESSAGES[box] ?? null;
-      if (!selected) return no("Mailbox does not exist");
-      sock.write(`* ${selected.length} EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n`);
-      return ok("[READ-ONLY] EXAMINE completed");
-    }
-    if (upper.startsWith("UID SEARCH")) {
-      let hits = selected;
-      const from = /FROM "([^"]*)"/i.exec(rest);
-      if (from) hits = hits.filter((x) => x.raw.toLowerCase().split("\r\n\r\n")[0].includes(`from: `) && x.raw.split("\r\n").find((l) => l.startsWith("From:")).toLowerCase().includes(from[1].toLowerCase()));
-      const subj = /SUBJECT "([^"]*)"/i.exec(rest);
-      if (subj) hits = hits.filter((x) => x.raw.split("\r\n").find((l) => l.startsWith("Subject:")).toLowerCase().includes(subj[1].toLowerCase()));
-      if (/UNSEEN/i.test(rest)) hits = hits.filter((x) => !x.flags.includes("\\Seen"));
-      sock.write(`* SEARCH ${hits.map((x) => x.uid).join(" ")}\r\n`);
-      return ok();
-    }
-    if (upper.startsWith("UID FETCH") || upper.startsWith("FETCH")) {
-      const isUid = upper.startsWith("UID");
-      const mm = /FETCH (\S+) (.*)$/i.exec(rest);
-      const set = mm[1];
-      const spec = mm[2];
-      let picks;
-      if (isUid) {
-        const wanted = set.split(",").map(Number);
-        picks = selected.map((x, i) => [x, i + 1]).filter(([x]) => wanted.includes(x.uid));
-      } else {
-        const [a, b] = set.split(":").map(Number);
-        picks = selected.map((x, i) => [x, i + 1]).filter(([, i]) => i >= a && i <= (b || a));
+    switch (verb) {
+      case "CAPABILITY": say(`CAPABILITY ${caps}`); return ok();
+      case "LIST":
+        say('LIST (\\Noselect \\HasChildren) "/" "Parent"');
+        for (const name of Object.keys(mail)) say(`LIST (\\HasNoChildren${name === "Deleted Messages" ? " \\Trash" : name === "Sent Messages" ? " \\Sent" : ""}) "/" "${name}"`);
+        return ok();
+      case "STATUS": {
+        const box = mail[boxOf(more[0])];
+        say(`STATUS "${str(more[0])}" (MESSAGES ${box.length} UNSEEN ${box.filter((m) => !m.flags.includes("\\Seen")).length})`);
+        return ok();
       }
-      for (const [msg, seq] of picks) sock.write(fetchItems(msg, seq, spec));
-      return ok();
+      case "EXAMINE": case "SELECT":
+        selected = boxOf(more[0]);
+        writable = verb === "SELECT";
+        if (!mail[selected]) return no("Mailbox does not exist");
+        say(`${mail[selected].length} EXISTS`);
+        return ok(`[READ-${writable ? "WRITE" : "ONLY"}] done`);
+      case "CREATE": mail[str(more[0])] = []; return ok();
+      case "APPEND": {
+        const box = boxOf(more[0]);
+        const n = uidFor(box);
+        mail[box].push({ uid: n, flags: more[1].join(" "), date: "20-Dec-2026 12:00:00 +0800", raw: str(more.at(-1)) });
+        return ok(`[APPENDUID 1 ${n}] APPEND completed`);
+      }
+      case "UID SEARCH": {
+        const keys = str(more[0]).toUpperCase?.() === "CHARSET" ? more.slice(2) : more;
+        try {
+          say(`SEARCH ${mail[selected].filter(matcher(keys)).map((m) => m.uid).join(" ")}`);
+          return ok();
+        } catch (err) {
+          return sock.write(`${tag} BAD ${err.message}\r\n`);
+        }
+      }
+      case "FETCH": case "UID FETCH": {
+        const [a, b] = more[0].split(":").map(Number);
+        const wanted = uid ? picked() : mail[selected].filter((_, i) => i + 1 >= a && i + 1 <= (b || a));
+        const spec = shown.toUpperCase();
+        for (const m of wanted) sock.write(fetchItems(m, mail[selected].indexOf(m) + 1, spec));
+        return ok();
+      }
     }
-    return sock.write(`${tag} BAD unsupported in fake: ${rest.split(" ")[0]}\r\n`);
+    if (!writable) return no("[READ-ONLY] folder was opened read-only");
+    switch (verb) {
+      case "UID STORE":
+        for (const m of picked()) {
+          const flags = new Set(m.flags.split(" ").filter(Boolean));
+          for (const f of more[2]) more[1].startsWith("+") ? flags.add(f) : flags.delete(f);
+          m.flags = [...flags].join(" ");
+        }
+        return ok();
+      case "UID COPY": return ok(`${copyTo(picked(), boxOf(more[1]))} copied`);
+      case "UID MOVE": {
+        const msgs = picked();
+        say(`OK ${copyTo(msgs, boxOf(more[1]))} moved`);
+        mail[selected] = mail[selected].filter((m) => !msgs.includes(m));
+        return ok("Move completed");
+      }
+      case "UID EXPUNGE": {
+        const gone = picked().filter((m) => m.flags.includes("\\Deleted"));
+        mail[selected] = mail[selected].filter((m) => !gone.includes(m));
+        return ok();
+      }
+      default: return sock.write(`${tag} BAD unsupported in fake: ${verb}\r\n`);
+    }
   }
 
   sock.on("data", (d) => {
-    buf += d.toString("latin1");
+    buf = Buffer.concat([buf, d]);
     for (;;) {
-      if (pendingLiteral) {
-        if (buf.length < pendingLiteral.needed) return;
-        pendingLiteral.line += buf.slice(0, pendingLiteral.needed) + "\"";
-        buf = buf.slice(pendingLiteral.needed);
-        const carry = pendingLiteral.line;
-        pendingLiteral = null;
-        buf = carry + buf; // continue reading rest of line
-        continue;
+      if (need) {
+        if (buf.length < need) return;
+        segments.push({ s: buf.subarray(0, need).toString("latin1") });
+        buf = buf.subarray(need);
+        need = 0;
       }
-      const idx = buf.indexOf("\r\n");
-      if (idx < 0) return;
-      const line = buf.slice(0, idx);
+      const at = buf.indexOf("\r\n");
+      if (at < 0) return;
+      const line = buf.subarray(0, at).toString("latin1");
+      buf = buf.subarray(at + 2);
       const lit = /\{(\d+)\}$/.exec(line);
       if (lit) {
-        buf = buf.slice(idx + 2);
-        pendingLiteral = { needed: Number(lit[1]), line: line.slice(0, lit.index) + '"' };
-        // close the quote after the literal for our simple matcher
-        const n = Number(lit[1]);
+        segments.push(line.slice(0, lit.index));
+        need = Number(lit[1]);
         sock.write("+ go ahead\r\n");
-        pendingLiteral.needed = n;
-        pendingLiteral.close = true;
         continue;
       }
-      buf = buf.slice(idx + 2);
-      handle(line);
+      segments.push(line);
+      const whole = segments;
+      segments = [];
+      handle(whole);
     }
   });
   sock.on("error", () => {});
 });
 
+// ---- SMTP with STARTTLS -----------------------------------------------------
+
+const sent = [];
+const secure = process.env.FAKE_CERT ? tls.createSecureContext({ cert: fs.readFileSync(process.env.FAKE_CERT), key: fs.readFileSync(process.env.FAKE_KEY) }) : null;
+
+function smtp(sock, encrypted) {
+  let buf = "";
+  let envelope = { encrypted, authed: false, from: null, to: [] };
+  let data = false;
+  const say = (t) => sock.write(`${t}\r\n`);
+  const onData = (d) => {
+    buf += d.toString("latin1");
+    for (;;) {
+      if (data) {
+        const end = buf.indexOf("\r\n.\r\n");
+        if (end < 0) return;
+        const raw = buf.slice(0, end + 2).replace(/^\.\./gm, ".");
+        buf = buf.slice(end + 5);
+        data = false;
+        sent.push({ ...envelope, raw });
+        fs.writeFileSync(SMTP_LOG, JSON.stringify(sent));
+        if (/^Subject: vanish/m.test(raw)) return sock.destroy();
+        say("250 2.0.0 Ok: queued");
+        continue;
+      }
+      const at = buf.indexOf("\r\n");
+      if (at < 0) return;
+      const line = buf.slice(0, at);
+      buf = buf.slice(at + 2);
+      const verb = line.split(/[ :]/)[0].toUpperCase();
+      if (verb === "EHLO") { say("250-fake"); if (!encrypted) say("250-STARTTLS"); say("250 AUTH PLAIN"); }
+      else if (verb === "STARTTLS") {
+        sock.off("data", onData);
+        sock.write("220 go ahead\r\n");
+        smtp(new tls.TLSSocket(sock, { isServer: true, secureContext: secure }), true);
+        return;
+      } else if (verb === "AUTH") {
+        const [, user, pass] = Buffer.from(line.split(" ")[2], "base64").toString().split("\0");
+        envelope.authed = encrypted && user === USER && pass === PASS;
+        say(envelope.authed ? "235 ok" : "535 5.7.8 bad credentials");
+      } else if (!envelope.authed) say("530 authenticate first");
+      else if (verb === "MAIL") { envelope.from = /<(.*)>/.exec(line)[1]; say("250 ok"); }
+      else if (verb === "RCPT") { const to = /<(.*)>/.exec(line)[1]; if (to.startsWith("reject")) say("550 5.1.1 no such user"); else { envelope.to.push(to); say("250 ok"); } }
+      else if (verb === "DATA") { data = true; say("354 go"); }
+      else if (verb === "QUIT") { say("221 bye"); sock.end(); }
+      else say("500 what");
+    }
+  };
+  sock.on("data", onData);
+  sock.on("error", () => {});
+}
+
 fs.writeFileSync(LOG, "");
+fs.writeFileSync(SMTP_LOG, "[]");
 server.listen(PORT, "127.0.0.1", () => console.log(`fake imap on ${PORT}`));
+net.createServer((sock) => { sock.write("220 fake ESMTP\r\n"); smtp(sock, false); }).listen(SMTP_PORT, "127.0.0.1", () => console.log(`fake smtp on ${SMTP_PORT}`));
