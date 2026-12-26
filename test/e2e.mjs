@@ -2,6 +2,7 @@
 // Walks the whole OAuth flow (DCR + PKCE + consent with passphrase) and calls every tool.
 import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import assert from "node:assert/strict";
 
 const BASE = process.env.BASE || "http://localhost:8787";
@@ -47,7 +48,7 @@ const authUrl = (cid, redirect) => {
   u.searchParams.set("response_type", "code");
   u.searchParams.set("client_id", cid);
   u.searchParams.set("redirect_uri", redirect);
-  u.searchParams.set("scope", "mail:read");
+  u.searchParams.set("scope", "mail:read mail:organize mail:send offline_access");
   u.searchParams.set("state", "xyz");
   u.searchParams.set("code_challenge", challenge);
   u.searchParams.set("code_challenge_method", "S256");
@@ -66,6 +67,8 @@ const cookie = (r.headers.getSetCookie?.() || []).map((c) => c.split(";")[0]).jo
 const handle = /name="handle" value="([^"]+)"/.exec(html)?.[1];
 check("consent page renders with handle", r.status === 200 && !!handle);
 check("consent page forbids framing", (r.headers.get("x-frame-options") || "") === "DENY");
+
+check("the page offers organising ticked and sending unticked", /name="organise" value="yes" checked/.test(html) && /name="send" value="yes">/.test(html));
 
 const post = (pass, decision = "approve") =>
   fetch(`${BASE}/authorize`, {
@@ -92,7 +95,7 @@ r = await fetch(asm.token_endpoint, {
   headers: { "content-type": "application/x-www-form-urlencoded" },
   body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, client_id: client.client_id, code_verifier: verifier, resource: `${BASE}/mcp` }),
 });
-const tok = await r.json();
+let tok = await r.json();
 check("token exchange", !!tok.access_token, `scope=${tok.scope} refresh=${!!tok.refresh_token}`);
 
 // 5. MCP calls
@@ -118,12 +121,12 @@ let res = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities:
 check("initialize", res.status === 200 && !!res.body?.result?.serverInfo, JSON.stringify(res.body?.result?.serverInfo ?? res.raw ?? res.body).slice(0, 120));
 res = await rpc("tools/list", {});
 const names = res.body?.result?.tools?.map((t) => t.name) ?? [];
-check("tools/list has the 5 read-only tools", ["list_mailboxes", "list_recent", "search_messages", "read_message", "read_attachment"].every((n) => names.includes(n)), names.join(","));
+check("a connection with nothing ticked gets only the reading tools", names.length === 7 && ["list_mailboxes", "list_recent", "search_messages", "read_message", "read_attachment", "read_thread", "list_conversations"].every((n) => names.includes(n)), names.join(","));
 check("every tool is marked read-only", (res.body?.result?.tools ?? []).every((t) => t.annotations?.readOnlyHint === true));
 
 res = await rpc("tools/call", { name: "list_mailboxes", arguments: {} });
 const boxes = toolJson(res);
-check("list_mailboxes skips \\Noselect and decodes UTF-7", boxes.length === 3 && boxes.some((b) => b.name === "Résumé") && boxes.some((b) => b.special_use === "Trash"), JSON.stringify(boxes));
+check("list_mailboxes skips \\Noselect and decodes UTF-7", boxes.length === 7 && !boxes.some((b) => b.name === "Parent") && boxes.some((b) => b.name === "Résumé") && boxes.some((b) => b.special_use === "Trash") && boxes.find((b) => b.name === "INBOX").unread === 3, JSON.stringify(boxes));
 
 res = await rpc("tools/call", { name: "list_recent", arguments: { limit: 2 } });
 const recent = toolJson(res);
@@ -195,16 +198,161 @@ check("missing uid gives a clean error", res.body.result.isError === true);
 res = await rpc("tools/call", { name: "search_messages", arguments: { since: "2026-13-40" } });
 check("bad date is refused", res.body.result?.isError === true || !!res.body.error);
 
+// ---- searching --------------------------------------------------------------
+
+const found = async (args) => parsed(await call("search_messages", args));
+const uidsOf = (x) => x.messages.map((m) => m.uid).sort((a, b) => a - b).join();
+let q = await found({ query: "from:majestic OR from:supplier" });
+check("OR joins two senders", uidsOf(q) === "101,105", uidsOf(q));
+q = await found({ query: "{from:majestic from:supplier} -subject:invoice" });
+check("braces and minus", uidsOf(q) === "105", uidsOf(q));
+q = await found({ query: "subject:Café" });
+check("a word with accents inside a query", uidsOf(q) === "102", uidsOf(q));
+q = await found({ query: 'has:attachment in:inbox "Statement attached"' });
+check("has:attachment, a phrase and in:", uidsOf(q) === "105" && q.messages[0].attachments?.join() === "statement.pdf", JSON.stringify(q.messages[0]));
+q = await found({ query: "from:tan" });
+check("no mailbox means everything but Trash and Junk, and says what is there", uidsOf(q) === "201" && q.also_in_trash_or_junk === 1, JSON.stringify([uidsOf(q), q.also_in_trash_or_junk]));
+q = await found({ query: "from:tan in:anywhere" });
+check("in:anywhere reaches Trash", uidsOf(q) === "21,201", uidsOf(q));
+q = await found({ query: "in:sent subject:roof" });
+check("a folder by what it is for", q.messages[0]?.mailbox === "Sent Messages");
+q = await found({ mailbox: "INBOX", since: "2026-12-14T12:00:00+08:00" });
+check("since an exact time", uidsOf(q) === "105,202", uidsOf(q));
+let bad = await call("search_messages", { query: "is:important" });
+check("an operator iCloud has no answer to says so", bad.isError && /is:unread/.test(bad.content[0].text));
+q = await found({ query: "from:majestic" });
+check("summaries carry a snippet and flags", q.messages[0].snippet.startsWith("Thank you for staying") && q.messages[0].flagged === false && q.messages[0].replied === false);
+q = await found({ query: "from:trip subject:confirmation", mailbox: "trash" });
+check("a snippet from a long HTML message", q.messages[0].snippet.startsWith("Booking No. 1433816") && q.messages[0].attachments.length === 4, JSON.stringify(q.messages[0]));
+q = await found({ query: "from:paper.example" });
+check("newsletters are marked as bulk", q.messages[0].bulk === true);
+bad = await call("list_recent", { mailbox: "Nowhere" });
+check("an unknown folder lists the real ones", bad.isError && bad.content[0].text.includes("Deleted Messages"));
+
+// ---- conversations ----------------------------------------------------------
+
+const talk = parsed(await call("read_thread", { uid: 201 }));
+check("a conversation is gathered from Inbox, Sent and Trash, in order", talk.messages.map((m) => m.uid).join() === "21,301,201" && talk.messages[1].sent_by_you, JSON.stringify(talk.messages.map((m) => [m.mailbox, m.uid])));
+check("quoted text is left out", talk.messages[2].body.endsWith("confirm the address?") && talk.messages[1].body === "Would Thursday suit?");
+const ticket = parsed(await call("read_thread", { mailbox: "sent", uid: 303 }));
+check("a ticket reply that cites nothing still joins", ticket.messages.map((m) => m.uid).join() === "303,22", JSON.stringify(ticket.messages.map((m) => m.uid)));
+
+const convs = async (args) => parsed(await call("list_conversations", { since: "2026-12-10", ...args })).conversations;
+const mine = await convs({ waiting_on: "you" });
+check("waiting on the owner: Mei, and not the newsletter or deleted mail", mine.some((c) => c.subject === "Site visit" && c.message_count === 3) && !mine.some((c) => /brief|Refund/.test(c.subject)), JSON.stringify(mine.map((c) => c.subject)));
+const latest = await convs({ since: "2026-12-14T00:00:00+08:00" });
+check("a short check still sees what came before", latest.find((c) => c.subject === "Site visit")?.message_count === 3 && !latest.some((c) => /roof/.test(c.subject)), JSON.stringify(latest.map((c) => [c.subject, c.message_count])));
+const theirs = await convs({ waiting_on: "them" });
+check("waiting on the other side: only the roof quote", theirs.map((c) => c.subject).join() === "Quote for the roof", JSON.stringify(theirs.map((c) => c.subject)));
+
+// The reading connection can't change anything, even by naming the tools.
+for (const name of ["update_messages", "move_messages", "trash_messages", "save_draft", "send_message", "send_draft"]) {
+  const x = await rpc("tools/call", { name, arguments: { uid: 101, uids: [101], to: ["a@b.example"], read: true, body: "x", subject: "x" } });
+  if (!(x.body?.error || x.body?.result?.isError)) check(`${name} is refused without permission`, false);
+}
+const logText = () => fs.readFileSync(process.env.FAKE_IMAP_LOG || "/tmp/fake-imap.log", "utf8");
+const WRITES = /^(SELECT|STORE|UID STORE|COPY|UID COPY|MOVE|UID MOVE|EXPUNGE|UID EXPUNGE|APPEND|DELETE|RENAME|CREATE)\b/i;
+check("a reading connection sends no command that could change mail", !logText().split("\n").some((l) => WRITES.test(l)));
+
+// ---- changing mail ----------------------------------------------------------
+
+async function signIn(choices) {
+  const c = await register(REDIRECT);
+  const first = await fetch(authUrl(c.client_id, REDIRECT), { redirect: "manual" });
+  const jar = first.headers.getSetCookie().map((x) => x.split(";")[0]).join("; ");
+  const h = /name="handle" value="([^"]+)"/.exec(await first.text())[1];
+  const done = await (await fetch(`${BASE}/authorize`, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded", cookie: jar, origin: BASE }, body: new URLSearchParams({ handle: h, passphrase: PASSPHRASE, decision: "approve", ...choices }) })).text();
+  const url = new URL(/<a href="([^"]+)"/.exec(done)[1].replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n))));
+  const t = await fetch(asm.token_endpoint, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "authorization_code", code: url.searchParams.get("code"), redirect_uri: REDIRECT, client_id: c.client_id, code_verifier: verifier, resource: `${BASE}/mcp` }) });
+  return t.json();
+}
+const toolNames = async () => (await rpc("tools/list", {})).body.result.tools.map((t) => t.name);
+tok = await signIn({ organise: "yes" });
+let have = await toolNames();
+check("organising alone brings drafts but no sending", have.includes("save_draft") && !have.some((n) => n.startsWith("send_")), have.join());
+tok = await signIn({ organise: "yes", send: "yes" });
+have = await toolNames();
+check("both boxes bring every tool", have.length === 14, String(have.length));
+
+/** Talks straight to the fake mail server. */
+const control = (line) => new Promise((done) => {
+  const s = net.connect(1143, "127.0.0.1", () => s.write(`x ${line}\r\n`));
+  s.on("data", (d) => { if (d.toString().includes("x OK")) { s.destroy(); done(); } });
+});
+const box = async (mailbox) => parsed(await call("list_recent", { mailbox, limit: 50 }));
+
+let out = parsed(await call("update_messages", { uids: [102, 999], read: true, flagged: true }));
+check("marking read and flagged, naming what isn't there", out.messages[0].unread === false && out.messages[0].flagged === true && out.not_found.join() === "999", JSON.stringify(out));
+out = parsed(await call("move_messages", { uids: [102, 105], to: "archive" }));
+check("moving returns the new uids", out.to === "Archive" && out.moved.length === 2 && (await box("Archive")).map((m) => m.uid).sort().join() === out.moved.map((m) => m.new_uid).join(), JSON.stringify(out));
+bad = await call("move_messages", { uids: [101], to: "Deleted Messages" });
+check("moving to Trash has its own tool", bad.isError === true);
+await control("XCAPS IMAP4rev1 UIDPLUS");
+out = parsed(await call("trash_messages", { uids: [101] }));
+check("trashing without MOVE copies before it removes", (await box("trash")).some((m) => m.uid === out.moved[0].new_uid) && !(await box("INBOX")).some((m) => m.uid === 101));
+await control("XCAPS IMAP4rev1");
+bad = await call("trash_messages", { uids: [201] });
+check("a server that can't move safely is left alone", bad.isError && (await box("INBOX")).some((m) => m.uid === 201));
+await control("XRESET");
+await call("create_mailbox", { name: "Projets été" });
+check("a new folder with accents", parsed(await call("list_mailboxes", {})).some((b) => b.name === "Projets été"));
+
+// Drafts
+out = parsed(await call("save_draft", { reply_to: { uid: 201 }, reply_all: true, body: "It is 5 Jalan Example.\nSee you – Thursday." }));
+check("a drafted reply addresses itself", out.to.join() === "Mei Tan <mei@client.example>" && out.cc.join() === "Raj <raj@client.example>" && out.subject === "Re: Site visit" && out.mailbox === "Drafts" && out.uid > 0, JSON.stringify(out));
+const first = out.uid;
+let conv = (await convs({ waiting_on: "you" })).find((c) => c.subject === "Site visit");
+check("the conversation shows the draft and still waits", conv?.draft?.uid === first, JSON.stringify(conv?.draft));
+out = parsed(await call("save_draft", { reply_to: { uid: 201 }, body: "Second version.", replaces_uid: first }));
+const drafts = await box("Drafts");
+check("a new version replaces the old, which goes to Trash", drafts.length === 1 && drafts[0].uid === out.uid && (await box("trash")).some((m) => m.snippet.startsWith("It is 5 Jalan")), JSON.stringify(drafts.map((d) => d.uid)));
+bad = await call("save_draft", { body: "x", to: ["a@b.example"], replaces_uid: 12345 });
+check("replacing a draft that is gone writes nothing", bad.isError && (await box("Drafts")).length === 1);
+const outbox = () => JSON.parse(fs.readFileSync(process.env.FAKE_SMTP_LOG || "/tmp/fake-smtp.json", "utf8"));
+check("nothing was sent by drafting", outbox().length === 0);
+
+// Sending
+bad = await call("send_draft", { uid: out.uid, to: ["someone@else.example"], subject: "Re: Site visit" });
+check("a draft that says something else is not sent", bad.isError && /mei@client\.example/.test(bad.content[0].text) && outbox().length === 0);
+let sentNow = parsed(await call("send_draft", { uid: out.uid, to: ["mei@client.example"], subject: "Re: Site visit" }));
+let last = outbox().at(-1);
+check("a draft is sent over TLS, signed in, to its recipients", sentNow.sent && last.encrypted && last.authed && last.from === "test@example.com" && last.to.join() === "mei@client.example", JSON.stringify([sentNow, last && { ...last, raw: undefined }]));
+check("the sent reply is threaded", /^In-Reply-To: <visit-3@client\.example>/m.test(last.raw) && last.raw.includes("<visit-1@client.example>") && last.raw.includes("> Would Thursday suit?"), last.raw.slice(0, 700));
+check("then the draft is gone, Sent has it and the original is marked replied", (await box("Drafts")).length === 0 && (await box("sent")).some((m) => m.uid === sentNow.sent_copy.uid) && (await box("INBOX")).find((m) => m.uid === 201).replied);
+check("and the conversation no longer waits on the owner", !(await convs({ waiting_on: "you" })).some((c) => c.subject === "Site visit"));
+
+sentNow = parsed(await call("send_message", { to: ["Zoë Lim <zoe@friend.example>"], bcc: ["quiet@friend.example"], subject: "Café – mañana 🎉", body: ".leading dot\nfrom me", attachments: [{ filename: "résumé.txt", content_base64: Buffer.from("hello").toString("base64") }, { mailbox: "trash", uid: 8, index: 0 }] }));
+last = outbox().at(-1);
+check("bcc is delivered but never shown to the others", last.to.join() === "zoe@friend.example,quiet@friend.example" && !/^bcc:/im.test(last.raw) && !last.raw.includes("quiet@"));
+const copy = parsed(await call("read_message", { mailbox: "sent", uid: sentNow.sent_copy.uid }));
+check("the copy reads back whole: accents, emoji, dots and files", copy.subject === "Café – mañana 🎉" && copy.to === "Zoë Lim <zoe@friend.example>" && copy.body === ".leading dot\nfrom me" && copy.attachments[0].filename === "résumé.txt" && copy.attachments[0].text === "hello" && copy.attachments[1].text.includes("Receipt total RM 920.67"), JSON.stringify(copy).slice(0, 600));
+check("the wire copy keeps its leading dot", /\r\n\.leading dot\r\n/.test(last.raw));
+
+parsed(await call("send_message", { to: ["ann@friend.example"], forward: { mailbox: "trash", uid: 8 }, body: "FYI" }));
+last = outbox().at(-1);
+check("a forward carries the original's words and files", /^Subject: Fwd: Booking confirmation 1433/m.test(last.raw) && last.raw.includes('filename="receipt.pdf"') && last.raw.includes("Forwarded message") && last.raw.includes("multipart/alternative"));
+
+let count = outbox().length;
+bad = await call("send_message", { to: ["ok@friend.example", "reject@friend.example"], subject: "x", body: "x" });
+check("one refused address stops the whole message", bad.isError && /Not sent.*reject@friend\.example/.test(bad.content[0].text) && outbox().length === count, bad.content[0].text);
+bad = await call("send_message", { to: ["a@friend.example\r\nRCPT TO:<evil@x.example>"], subject: "x", body: "x" });
+check("an address can't smuggle a command", bad.isError === true && outbox().length === count);
+parsed(await call("send_message", { to: ["a@friend.example"], subject: "Hi\r\nBcc: evil@x.example", body: "x" }));
+check("a subject can't smuggle a header", !/^Bcc:/m.test(outbox().at(-1).raw) && outbox().at(-1).to.length === 1);
+bad = await call("send_message", { to: ["a@friend.example"], subject: "vanish", body: "x" });
+check("a lost answer says it may have been sent", bad.isError && /may have been sent/.test(bad.content[0].text), bad.content[0].text);
+
 // 6. A token for this resource with a bad value is refused
 r = await fetch(`${BASE}/mcp`, { method: "POST", headers: { authorization: "Bearer nope", "content-type": "application/json" }, body: "{}" });
 check("bad token refused", r.status === 401);
 
-// 7. Fake server log: read-only proof
+// 7. What reached the mail server
 const log = fs.readFileSync(process.env.FAKE_IMAP_LOG || "/tmp/fake-imap.log", "utf8");
 const lines = log.trim().split("\n");
-check("no SELECT/STORE/COPY/MOVE/EXPUNGE/APPEND/DELETE sent", !lines.some((l) => /^(SELECT|STORE|UID STORE|COPY|UID COPY|MOVE|UID MOVE|EXPUNGE|UID EXPUNGE|APPEND|DELETE|RENAME|CREATE)\b/i.test(l)));
+check("nothing is ever deleted for good", !lines.some((l) => /^(EXPUNGE|DELETE|RENAME)\b/i.test(l)));
 check("every body fetch uses PEEK", lines.filter((l) => /FETCH/i.test(l)).every((l) => !/BODY\[/i.test(l)));
 check("password never logged by the fake (sanity)", !log.includes("test-app-password"));
 
 console.log(results.join("\n"));
+console.log(`${results.filter((x) => x.startsWith("PASS")).length} of ${results.length} passed`);
 console.log(`\n${lines.length} IMAP commands seen. Sample:\n${lines.slice(0, 12).join("\n")}`);

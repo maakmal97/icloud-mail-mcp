@@ -1,11 +1,14 @@
-// Minimal, read-only IMAP4rev1 client for Cloudflare Workers.
+// Minimal IMAP4rev1 client for Cloudflare Workers.
 //
-// Read-only by construction:
+// A session is read-only unless it is opened for writing:
 //  - mailboxes are opened with EXAMINE (never SELECT), so the server keeps
 //    them read-only for the whole session;
 //  - message bodies are fetched with BODY.PEEK, so the \Seen flag is never set;
-//  - send() refuses any command that is not on READ_ONLY_COMMANDS, so a future
-//    edit cannot add STORE, COPY, MOVE, EXPUNGE, APPEND or DELETE by accident.
+//  - command() refuses anything that is not on READ_ONLY_COMMANDS.
+//
+// A write session adds WRITE_COMMANDS and nothing else. Mail is never deleted for good:
+// DELETE and plain EXPUNGE are always refused, and a message may only be removed from a
+// folder after the server has confirmed a copy of it in another one (see guardWrite).
 
 export interface Transport {
   readable: ReadableStream<Uint8Array>;
@@ -35,7 +38,15 @@ const READ_ONLY_COMMANDS = new Set([
   "FETCH",
   "UID SEARCH",
   "UID FETCH",
+  "STATUS",
 ]);
+
+const WRITE_COMMANDS = new Set(["SELECT", "UID STORE", "UID MOVE", "UID COPY", "UID EXPUNGE", "APPEND", "CREATE"]);
+
+/** Only these flags may be set or cleared; \Deleted only ever set, and only as guardWrite allows. */
+const SAFE_STORE = /^UID STORE [\d,]+ (?:[+-]FLAGS\.SILENT \((?:\\Seen|\\Flagged|\\Answered|\$Forwarded)\)|\+FLAGS\.SILENT \(\\Deleted\))$/;
+
+const uidSetOf = (text: string) => /^UID [A-Z]+ ([\d,]+)/i.exec(text)?.[1] ?? "";
 
 const encoder = new TextEncoder();
 const latin1 = new TextDecoder("latin1");
@@ -46,8 +57,13 @@ export class ImapClient {
   private buf = new Uint8Array(0);
   private tagCounter = 0;
   private closed = false;
+  /** The uids last copied out of the open folder: the only ones that may be removed from it. */
+  private copied: string | null = null;
 
-  constructor(private transport: Transport) {
+  constructor(
+    private transport: Transport,
+    private mode: "read" | "write" = "read",
+  ) {
     this.reader = transport.readable.getReader();
     this.writer = transport.writable.getWriter();
   }
@@ -100,11 +116,17 @@ export class ImapClient {
   /**
    * Sends one command and returns its untagged responses.
    * `parts` are joined; a Uint8Array part is sent as a synchronising literal.
-   * `verb` must be on the read-only allow-list.
+   * `verb` must be on the allow-list for this session.
    */
   async command(parts: (string | Uint8Array)[], verb: string): Promise<UntaggedResponse[]> {
-    if (!READ_ONLY_COMMANDS.has(verb)) {
-      throw new ImapError(`Refusing non read-only IMAP command: ${verb}`);
+    return (await this.run(parts, verb)).untagged;
+  }
+
+  /** As command(), with the text of the server's final OK, which carries the new uids of moved mail. */
+  async run(parts: (string | Uint8Array)[], verb: string): Promise<{ untagged: UntaggedResponse[]; ok: string }> {
+    const writes = WRITE_COMMANDS.has(verb);
+    if (!READ_ONLY_COMMANDS.has(verb) && !(writes && this.mode === "write")) {
+      throw new ImapError(`Refusing ${writes ? "to change mail in a read-only session" : "IMAP command"}: ${verb}`);
     }
     const first = parts[0];
     if (typeof first !== "string" || !first.toUpperCase().startsWith(verb)) {
@@ -117,6 +139,8 @@ export class ImapClient {
         throw new ImapError("Refusing a FETCH that could mark messages as read");
       }
     }
+    if (writes) this.guardWrite(parts.filter((p) => typeof p === "string").join(""), verb);
+    const untagged: UntaggedResponse[] = [];
 
     const tag = `A${String(++this.tagCounter).padStart(4, "0")}`;
     await this.write(encoder.encode(`${tag} `));
@@ -125,21 +149,37 @@ export class ImapClient {
         await this.write(encoder.encode(part));
       } else {
         await this.write(encoder.encode(`{${part.byteLength}}\r\n`));
-        const cont = await this.readResponse(tag, true);
-        if (cont.kind !== "continue") throw new ImapError("Server refused literal");
+        for (;;) {
+          const cont = await this.readResponse(tag, true);
+          if (cont.kind === "continue") break;
+          if (cont.kind === "tagged") throw new ImapError(`${cont.status} ${cont.text}`.trim());
+          untagged.push(cont.response);
+        }
         await this.write(part);
       }
     }
     await this.write(encoder.encode("\r\n"));
 
-    const untagged: UntaggedResponse[] = [];
     for (;;) {
       const resp = await this.readResponse(tag, false);
       if (resp.kind === "untagged") untagged.push(resp.response);
       else if (resp.kind === "tagged") {
         if (resp.status !== "OK") throw new ImapError(`${resp.status} ${resp.text}`.trim());
-        return untagged;
+        if (verb === "UID COPY") this.copied = uidSetOf(first);
+        else if (verb === "SELECT" || verb === "EXAMINE") this.copied = null;
+        return { untagged, ok: resp.text };
       }
+    }
+  }
+
+  /** Refuses any write that could lose mail. */
+  private guardWrite(text: string, verb: string): void {
+    const removes = /\\Deleted/i.test(text) || verb === "UID EXPUNGE";
+    if (removes && (this.copied === null || this.copied !== uidSetOf(text))) {
+      throw new ImapError("Refusing to remove mail that has not been copied first");
+    }
+    if (verb === "UID STORE" && !SAFE_STORE.test(text)) {
+      throw new ImapError("Refusing an unexpected change of flags");
     }
   }
 

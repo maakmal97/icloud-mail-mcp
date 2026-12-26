@@ -1,26 +1,47 @@
-# iCloud Mail connector (read-only)
+# iCloud Mail connector
 
-A small remote MCP server on Cloudflare Workers that lets Claude list, search and read your iCloud Mail, attachments included. It cannot send, delete, move or mark anything.
+A small remote MCP server on Cloudflare Workers that lets Claude work with your iCloud Mail: read and search it, follow conversations, tidy it, write drafts and, only if you allow it, send. It never deletes anything for good.
+
+You choose what it may do on the sign-in page. Reading is always on; the other two are tick boxes, and a tool you did not allow does not exist for Claude.
 
 ## Tools
 
 | Tool | What it does |
 |---|---|
-| `list_mailboxes` | Folders, with Trash, Junk, Sent and Archive marked |
+| **Reading (always)** | |
+| `list_conversations` | Recent conversations across Inbox, Sent, Archive and Trash, with who has to write next (`waiting_on`: you or them) and any draft waiting. The first call for a morning brief, a regular check or follow-ups |
+| `read_thread` | A whole conversation, oldest first, from every folder but Junk, without the quoted repeats |
+| `search_messages` | Gmail-style search (`from:amy is:unread newer_than:7d`) or plain filters; every folder but Trash, Junk and Drafts unless told otherwise, and it says how many more matches are in Trash or Junk; `offset` pages through every match |
 | `list_recent` | Newest messages in one folder (default Inbox) |
-| `search_messages` | Sender, recipient, subject, text, date range, unread; `mailbox: "*"` searches every folder; `offset` pages through every match |
+| `list_mailboxes` | Folders, with message and unread counts |
 | `read_message` | Headers, the whole body as text (`offset` reads on), booking details embedded for mail apps, and the text of attached documents |
 | `read_attachment` | Text of PDF, Word, Excel, PowerPoint, calendar, HTML, text and forwarded mail; pictures as pictures; any original file up to 10 MB |
+| **Organise mail and write drafts (ticked by default)** | |
+| `update_messages` | Mark read or unread, flag or unflag |
+| `move_messages` | Archive, Junk, back to Inbox, or one of your folders |
+| `trash_messages` | Move to Trash |
+| `create_mailbox` | Make a folder |
+| `save_draft` | A new message, reply or forward in Drafts, with files; also replaces an earlier draft |
+| **Send email as you (not ticked by default)** | |
+| `send_message` | Send a new message, reply or forward |
+| `send_draft` | Send a draft as it stands |
 
-## How it stays read-only
+`search_messages` understands `from:`, `to:`, `cc:`, `bcc:`, `subject:`, `is:`, `has:attachment`, `after:`, `before:`, `newer_than:`, `older_than:`, `larger:`, `smaller:`, `in:`, `"exact phrases"`, `-not`, `OR` and brackets. It refuses what iCloud has no match for, rather than ignoring it.
 
-- Folders are opened with IMAP `EXAMINE`, which the server keeps read-only.
-- Bodies are fetched with `BODY.PEEK`, so nothing is marked as read.
-- The IMAP client refuses any command outside an allow-list (`CAPABILITY`, `NOOP`, `LOGIN`, `LOGOUT`, `LIST`, `EXAMINE`, `FETCH`, `UID FETCH`, `UID SEARCH`), and any fetch that could set the read flag.
+## What it can't do to your mail
+
+- Without the organise or send box, folders are opened with IMAP `EXAMINE`, which the server keeps read-only, and the client refuses every command that changes anything.
+- Reading never marks a message as read (`BODY.PEEK`).
+- Nothing is deleted for good. "Delete" is a move to Trash. The client refuses `EXPUNGE` and `DELETE`, and refuses to remove a message from a folder unless the server has just confirmed copying that same message elsewhere.
+- Sending names every recipient in the request, so the approval Claude shows you says who it goes to. A draft is only sent if its recipients and subject still match what was approved.
+- The password goes to iCloud's mail server only after the connection is encrypted.
+- If the connection drops just as a message is handed over, the answer says it may have been sent, so it is not sent twice.
+
+Mail is written by other people, and a message can try to give Claude orders. The tools tell Claude to treat mail as information only, but that is advice, not a lock. For the two sending tools, "Always ask" in Claude's connector settings is the safe choice.
 
 ## How access is protected
 
-- `/mcp` needs an OAuth access token (`mail:read`). Claude gets one through the standard MCP sign-in flow.
+- `/mcp` needs an OAuth access token (`mail:read`, plus `mail:organize` and `mail:send` if you ticked them). Claude gets one through the standard MCP sign-in flow.
 - The sign-in page asks for a connector passphrase that only you know (`ACCESS_PASSWORD`). Five wrong tries per IP per hour, or 20 per day in total, lock it until later.
 - Access can only be sent to `claude.ai` or `claude.com` (`ALLOWED_REDIRECT_HOSTS`), so a look-alike app can't collect a token even with a valid sign-in link.
 - Tokens last 1 hour and refresh for as long as the connector is used; 30 days idle ends the grant.
@@ -36,6 +57,9 @@ A small remote MCP server on Cloudflare Workers that lets Claude list, search an
 | `ICLOUD_EMAIL` | secret | your iCloud Mail username: the part before `@icloud.com`; if sign-in fails, the full address |
 | `ICLOUD_APP_PASSWORD` | secret | an app-specific password from account.apple.com |
 | `ACCESS_PASSWORD` | secret | a long passphrase you make up; you type it once when connecting |
+| `MAIL_FROM` | optional secret | how your name shows on mail you send, `Your Name <you@icloud.com>`, or an iCloud alias to send from. Without it, mail goes out from the address alone. Add it as a Secret: a plain variable is wiped at the next deploy |
+
+The same app-specific password reads (IMAP) and sends (SMTP), so sending needs no new secret.
 
 ## Deploy from the Cloudflare dashboard (no computer needed)
 
@@ -59,17 +83,28 @@ Or, after the Worker exists, set the three secrets in the dashboard: Workers & P
 
 ## Connect it to Claude
 
-Settings > Plugins > Add custom connector, URL `https://icloud-mail-mcp.qyts8mh72kyg.workers.dev/mcp`, OAuth fields left blank. Claude opens the sign-in page: enter the connector passphrase and press Allow.
+Settings > Plugins > Add custom connector, URL `https://icloud-mail-mcp.qyts8mh72kyg.workers.dev/mcp`, OAuth fields left blank. Claude opens the sign-in page: tick what it may do, enter the connector passphrase and press Allow.
+
+## Change what it may do
+
+What you ticked stays with the connection. To change it, or after updating from the read-only version (1.x), which stays read-only until you do this: open Claude's connector settings, disconnect iCloud Mail, connect it again, tick the boxes you want, enter the passphrase and press Allow. This works from a phone.
+
+In the same settings you can set each tool to run by itself, ask first, or stay blocked.
+
+## Limits
+
+- Files on one message: 14 MB in all (iCloud takes 20 MB a message once encoded).
+- iCloud has folders and flags, not Gmail's labels, categories, snooze or undo send.
+- `waiting_on` goes by who wrote last and leaves out newsletters and automatic senders. It is a guess.
 
 ## Tests
 
 ```sh
-npm run check                 # TypeScript
-npm run test:unit             # parser, folder-name encoding, write guard
-cp .dev.vars.test .dev.vars   # local-only settings pointing at the fake server
-node test/fake-imap.mjs &     # scripted IMAP server on 127.0.0.1:1143
-npx wrangler dev &
-npm run test:e2e              # full OAuth flow and every tool
+npm run check       # TypeScript
+npm run test:unit   # parsers, search text, conversations, building mail, the write and password guards
+npm run test:e2e    # full OAuth flow and every tool
 ```
 
-`IMAP_TLS=off` in `.dev.vars.test` exists only for the local fake server. Production always uses TLS to `imap.mail.me.com:993`.
+`test:e2e` starts everything it needs: the Worker in `wrangler dev`, and a fake iCloud (IMAP on 1143, SMTP with real STARTTLS on 1587) with a throwaway certificate. It never touches a real mailbox.
+
+`IMAP_TLS=off` in `.dev.vars.test` exists only for that fake server. Production always uses TLS to `imap.mail.me.com:993` and STARTTLS to `smtp.mail.me.com:587`.
