@@ -10,6 +10,8 @@
 // DELETE and plain EXPUNGE are always refused, and a message may only be removed from a
 // folder after the server has confirmed a copy of it in another one (see guardWrite).
 
+import { provider } from "./provider";
+
 export interface Transport {
   readable: ReadableStream<Uint8Array>;
   writable: WritableStream<Uint8Array>;
@@ -39,6 +41,7 @@ const READ_ONLY_COMMANDS = new Set([
   "UID SEARCH",
   "UID FETCH",
   "STATUS",
+  "ID",
 ]);
 
 const WRITE_COMMANDS = new Set(["SELECT", "UID STORE", "UID MOVE", "UID COPY", "UID EXPUNGE", "APPEND", "CREATE"]);
@@ -54,7 +57,9 @@ const latin1 = new TextDecoder("latin1");
 export class ImapClient {
   private reader: ReadableStreamDefaultReader<Uint8Array>;
   private writer: WritableStreamDefaultWriter<Uint8Array>;
-  private buf = new Uint8Array(0);
+  private buf: Uint8Array = new Uint8Array(0);
+  /** How much of `buf` has been read already. */
+  private at = 0;
   private tagCounter = 0;
   private closed = false;
   /** The uids last copied out of the open folder: the only ones that may be removed from it. */
@@ -83,7 +88,8 @@ export class ImapClient {
     } catch (err) {
       // Never echo the command (it holds the password); keep only the server's reason.
       const reason = err instanceof Error ? err.message : String(err);
-      throw new ImapError(`iCloud sign-in failed: ${reason}`);
+      const help = provider.signInHelp && /AUTHENTICATIONFAILED|invalid credentials/i.test(reason) ? `. ${provider.signInHelp}` : "";
+      throw new ImapError(`${provider.title.replace(" Mail", "")} sign-in failed: ${reason}${help}`);
     }
   }
 
@@ -193,23 +199,27 @@ export class ImapClient {
     const { value, done } = await this.reader.read();
     if (done) throw new ImapError("IMAP connection closed by server");
     if (value && value.byteLength) {
-      const merged = new Uint8Array(this.buf.byteLength + value.byteLength);
-      merged.set(this.buf, 0);
-      merged.set(value, this.buf.byteLength);
+      const rest = this.buf.subarray(this.at);
+      const merged = new Uint8Array(rest.byteLength + value.byteLength);
+      merged.set(rest, 0);
+      merged.set(value, rest.byteLength);
       this.buf = merged;
+      this.at = 0;
     }
   }
 
   /** Reads one CRLF-terminated line, without the CRLF. */
   private async readLine(): Promise<Uint8Array> {
-    for (;;) {
-      const idx = indexOfCrlf(this.buf);
+    for (let looked = 0; ; ) {
+      const idx = indexOfCrlf(this.buf, this.at + looked);
       if (idx >= 0) {
-        const line = this.buf.slice(0, idx);
-        this.buf = this.buf.slice(idx + 2);
+        const line = this.buf.subarray(this.at, idx);
+        this.at = idx + 2;
         return line;
       }
-      if (this.buf.byteLength > 1_000_000) throw new ImapError("IMAP line too long");
+      const have = this.buf.byteLength - this.at;
+      if (have > 1_000_000) throw new ImapError("IMAP line too long");
+      looked = Math.max(0, have - 1);
       await this.fill();
     }
   }
@@ -217,9 +227,9 @@ export class ImapClient {
   private async readBytes(n: number): Promise<Uint8Array> {
     // Filled in place: growing one buffer per network chunk would copy a large message over and over.
     const out = new Uint8Array(n);
-    let have = Math.min(n, this.buf.byteLength);
-    out.set(this.buf.subarray(0, have));
-    this.buf = this.buf.slice(have);
+    let have = Math.min(n, this.buf.byteLength - this.at);
+    out.set(this.buf.subarray(this.at, this.at + have));
+    this.at += have;
     while (have < n) {
       const { value, done } = await this.reader.read();
       if (done) throw new ImapError("IMAP connection closed by server");
@@ -227,7 +237,10 @@ export class ImapClient {
       const take = Math.min(n - have, value.byteLength);
       out.set(value.subarray(0, take), have);
       have += take;
-      if (take < value.byteLength) this.buf = value.slice(take);
+      if (take < value.byteLength) {
+        this.buf = value;
+        this.at = take;
+      }
     }
     return out;
   }
@@ -288,91 +301,72 @@ export class ImapClient {
  * `skip` drops leading characters of the first segment (e.g. "* ").
  */
 export function tokenize(segments: (string | Uint8Array)[], skip = 0): ImapValue[] {
-  // Flatten into a char stream where a literal is a single special marker.
-  type Item = { ch: string } | { lit: Uint8Array };
-  const items: Item[] = [];
-  segments.forEach((seg, i) => {
-    if (typeof seg === "string") {
-      const s = i === 0 ? seg.slice(skip) : seg;
-      for (const ch of s) items.push({ ch });
-    } else items.push({ lit: seg });
-  });
+  // `seg` and `pos` are the place reached; a literal is a segment of its own.
+  let seg = 0;
+  let pos = skip;
 
-  let pos = 0;
-  const peek = () => items[pos];
-  const isCh = (it: Item | undefined, c?: string): it is { ch: string } =>
-    !!it && "ch" in it && (c === undefined || it.ch === c);
-
-  function parseList(close: string | null): ImapValue[] {
+  function parseList(nested: boolean): ImapValue[] {
     const out: ImapValue[] = [];
-    while (pos < items.length) {
-      const it = peek();
-      if (isCh(it, " ")) {
-        pos++;
+    while (seg < segments.length) {
+      const s = segments[seg];
+      if (typeof s !== "string") {
+        out.push(s);
+        seg++;
+        pos = 0;
         continue;
       }
-      if (close && isCh(it, close)) {
-        pos++;
-        return out;
-      }
-      if ("lit" in it!) {
-        out.push((it as { lit: Uint8Array }).lit);
-        pos++;
+      if (pos >= s.length) {
+        seg++;
+        pos = 0;
         continue;
       }
-      const c = (it as { ch: string }).ch;
-      if (c === "(") {
+      const c = s[pos];
+      if (c === " ") pos++;
+      else if (c === "(") {
         pos++;
-        out.push(parseList(")"));
+        out.push(parseList(true));
+      } else if (c === ")") {
+        pos++;
+        if (nested) return out;
       } else if (c === '"') {
         pos++;
-        let s = "";
-        while (pos < items.length) {
-          const x = peek();
-          pos++;
-          if (!isCh(x)) continue;
-          if (x.ch === "\\") {
-            const nx = peek();
-            pos++;
-            if (isCh(nx)) s += nx.ch;
-            continue;
+        let text = "";
+        let from = pos;
+        while (pos < s.length && s[pos] !== '"') {
+          if (s[pos] === "\\") {
+            text += s.slice(from, pos);
+            from = ++pos;
           }
-          if (x.ch === '"') break;
-          s += x.ch;
+          pos++;
         }
-        out.push(s);
+        out.push(text + s.slice(from, pos));
+        pos++;
       } else {
         // Atom. Square brackets (BODY[HEADER.FIELDS (A B)]) and a partial
         // <n> suffix are swallowed into the atom.
-        let s = "";
+        const from = pos;
         let depth = 0;
-        while (pos < items.length) {
-          const x = peek();
-          if (!isCh(x)) break;
-          if (depth === 0 && (x.ch === " " || x.ch === "(" || x.ch === ")")) break;
-          if (x.ch === "[") depth++;
-          if (x.ch === "]") depth = Math.max(0, depth - 1);
-          s += x.ch;
-          pos++;
+        for (; pos < s.length; pos++) {
+          const x = s[pos];
+          if (depth === 0 && (x === " " || x === "(" || x === ")")) break;
+          if (x === "[") depth++;
+          else if (x === "]") depth = Math.max(0, depth - 1);
         }
-        if (!s) {
-          pos++;
-          continue;
-        }
-        out.push(s.toUpperCase() === "NIL" ? null : s);
+        const atom = s.slice(from, pos);
+        out.push(atom.toUpperCase() === "NIL" ? null : atom);
       }
     }
     return out;
   }
 
-  return parseList(null);
+  return parseList(false);
 }
 
 // ---- helpers ----------------------------------------------------------------
 
-function indexOfCrlf(buf: Uint8Array): number {
-  for (let i = 0; i + 1 < buf.byteLength; i++) {
-    if (buf[i] === 13 && buf[i + 1] === 10) return i;
+function indexOfCrlf(buf: Uint8Array, from: number): number {
+  for (let i = buf.indexOf(13, from); i >= 0; i = buf.indexOf(13, i + 1)) {
+    if (buf[i + 1] === 10) return i;
   }
   return -1;
 }

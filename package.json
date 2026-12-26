@@ -1,13 +1,15 @@
 {
   "name": "icloud-mail-mcp",
-  "version": "2.0.2",
-  "description": "iCloud Mail MCP server for Claude, on Cloudflare Workers",
+  "version": "2.1.0",
+  "description": "iCloud Mail and Yahoo Mail MCP servers for Claude, on Cloudflare Workers",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
+    "deploy:yahoo": "wrangler deploy --config wrangler.yahoo.jsonc",
     "check": "tsc -p .",
     "test:unit": "esbuild test/unit.ts --bundle --platform=node --format=esm --outfile=.test-unit.mjs --log-level=warning && node .test-unit.mjs",
-    "test:e2e": "node test/run.mjs"
+    "test:e2e": "node test/run.mjs icloud",
+    "test:e2e:yahoo": "node test/run.mjs yahoo"
   },
   "license": "UNLICENSED",
   "dependencies": {

@@ -1,5 +1,6 @@
-// Sending one message through iCloud's SMTP server (port 587, STARTTLS).
+// Sending one message through the mail service's SMTP server (port 587, STARTTLS).
 import type { Transport } from "./imap";
+import { provider } from "./provider";
 
 export interface SmtpTransport extends Transport {
   /** Upgrades the connection to TLS. Absent only for the local test server. */
@@ -115,14 +116,14 @@ export async function sendMail(cfg: SmtpConfig, from: string, recipients: string
     let wire = new Wire(plain);
     const hello = await wire.reply();
     if (hello.code !== 220) throw new SmtpError(`greeting: ${hello.code} ${hello.text}`);
-    await wire.ask("EHLO icloud-mail-mcp", 250, "hello");
+    await wire.ask(`EHLO ${provider.id}-mail-mcp`, 250, "hello");
     if (plain.startTls) {
       // The password is only ever sent once the connection is encrypted.
       await wire.ask("STARTTLS", 220, "encryption");
       wire.release();
       live = plain.startTls();
       wire = new Wire(live);
-      await wire.ask("EHLO icloud-mail-mcp", 250, "hello");
+      await wire.ask(`EHLO ${provider.id}-mail-mcp`, 250, "hello");
     }
     await wire.ask(`AUTH PLAIN ${b64(`\0${cfg.user}\0${cfg.password}`)}`, 235, "sign-in");
     await wire.ask(`MAIL FROM:<${from}>`, 250, "sender refused");
@@ -142,7 +143,7 @@ export async function sendMail(cfg: SmtpConfig, from: string, recipients: string
     await Promise.race([
       talk(),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new SmtpError("iCloud took too long to answer")), cfg.timeoutMs ?? 60_000);
+        timer = setTimeout(() => reject(new SmtpError(`${provider.title} took too long to answer`)), cfg.timeoutMs ?? 60_000);
       }),
     ]);
   } catch (err) {

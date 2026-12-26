@@ -3,7 +3,8 @@ import { ImapClient, tokenize } from "../src/imap";
 import { encodeMailbox, decodeMailbox } from "../src/utf7";
 import { copyUids, fileNames, fetchMap } from "../src/mail";
 import { buildMessage, encodeWords, parseAddress, quotedPrintable, rewriteHeader, uniqueAddresses } from "../src/compose";
-import { imapDate, parseQuery } from "../src/query";
+import { type Row, headerFields, isBulkHeader, mainDomain, oneClick, peopleIn, publicHttps, senderKey, signed, sortOut, wayOut } from "../src/cleanup";
+import { fits, hasNot, imapDate, onlyTheServerKnows, parseQuery } from "../src/query";
 import { dotStuff, sendMail } from "../src/smtp";
 import { baseSubject, groupThreads, withoutQuoted } from "../src/threads";
 import PostalMime from "postal-mime";
@@ -183,4 +184,55 @@ assert.equal(copyUids(["done"]).size, 0);
   await assert.rejects(sendMail({ user: "u", password: "p", connect: () => refusing }, "a@b.example", ["c@d.example"], enc.encode("x")), /Not sent.*454/);
   assert.ok(!lines.some((l) => l.startsWith("AUTH")), "no sign-in without TLS");
 }
+
+// Clean-up: headers, who may go, and leaving a list
+{
+  const h = headerFields(enc.encode('From: =?utf-8?Q?Caf=C3=A9?= <Hi@Shop.example>\r\nSubject: a\r\n b\r\nList-Unsubscribe: <mailto:a@b.example?subject=x>,\r\n <https://shop.example/u?id=1>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\n'));
+  assert.equal(h.get("subject"), "a b");
+  assert.deepEqual(peopleIn(h.get("from")), { addresses: ["hi@shop.example"], name: "Café" });
+  assert.ok(isBulkHeader(h) && !isBulkHeader(new Map([["auto-submitted", "no"]])));
+  const w = wayOut(h.get("list-unsubscribe"), h.get("list-unsubscribe-post"));
+  assert.deepEqual(w, { link: "https://shop.example/u?id=1", oneClick: "https://shop.example/u?id=1", email: { to: "a@b.example", subject: "x", body: "unsubscribe" } });
+  assert.equal(wayOut("<https://shop.example/u>", undefined).oneClick, undefined);
+  for (const bad of ["http://shop.example/u", "https://127.0.0.1/u", "https://[::1]/u", "https://localhost/u", "https://box.local/u", "https://a:b@shop.example/", "https://shop.example:8443/", "https://2130706433/", "https://intranet/u"]) assert.equal(publicHttps(bad), false, bad);
+  assert.ok(signed("atlas1.free.mail.bf1.yahoo.com; dkim=pass header.i=@shop.example; spf=pass"));
+  assert.ok(!signed("atlas1.free.mail.bf1.yahoo.com; dkim=fail; spf=pass") && !signed("mx.evil.example; dkim=pass") && !signed("yahoo.evil.example; dkim=pass") && !signed("notyahoo.com; dkim=pass") && !signed(undefined));
+  assert.equal(mainDomain("a@mail.shop.com.my"), "shop.com.my");
+  assert.equal(mainDomain("a@mail.shop.example"), "shop.example");
+
+  let asked: [unknown, RequestInit | undefined] | null = null;
+  const reply = (status: number) => (async (url: unknown, init?: RequestInit) => ((asked = [url, init]), new Response(null, { status }))) as typeof fetch;
+  assert.deepEqual(await oneClick(w.oneClick!, reply(200)), { ok: true, status: 200 });
+  assert.equal(asked![1]!.method, "POST");
+  assert.equal(asked![1]!.body, "List-Unsubscribe=One-Click");
+  assert.equal(asked![1]!.redirect, "manual");
+  assert.equal((await oneClick(w.oneClick!, reply(302))).ok, false);
+  asked = null;
+  await assert.rejects(oneClick("https://localhost/u", reply(200)));
+  assert.equal(asked, null);
+
+  const row = (over: Partial<Row>): Row => ({ uid: 1, from: "news@shop.example", name: "Shop", to: "me@x.example", cc: "", subject: "Big sale", day: Date.UTC(2025, 0, 10), time: Date.UTC(2025, 0, 10), size: 2000, unread: true, starred: false, replied: false, bulk: true, files: false, ...over });
+  const test = (q: string, over: Partial<Row> = {}) => fits(parseQuery(q).tree!, row(over));
+  assert.equal(test("from:shop -subject:receipt"), true);
+  assert.equal(test("from:shop -subject:receipt", { subject: "Your receipt" }), false);
+  assert.equal(test("{from:other subject:sale} is:unread"), true);
+  assert.equal(test("before:2025-01-10"), false);
+  assert.equal(test("after:2025-01-10 larger:1k"), true);
+  assert.equal(test("-body:hats"), undefined); // Only the server can tell.
+  assert.equal(test("from:other hats"), false);
+  assert.equal(test("-sale"), false); // Seen in the subject, whatever the server says.
+  assert.equal(test("-has:attachment", { files: true }), false);
+  assert.deepEqual(onlyTheServerKnows(parseQuery("from:a -hats has:attachment").tree!), ["hats"]);
+  assert.equal(senderKey("Ali <Ali@X.com>"), "ali@x.com");
+  assert.equal(senderKey("@shop.com"), "shop.com");
+  for (const bad of ["com", "shop", "a b.com", ""]) assert.throws(() => senderKey(bad));
+  assert.ok(hasNot(parseQuery("a (b -c)").tree!) && !hasNot(parseQuery("a OR b").tree!));
+
+  const v = sortOut([row({}), row({ uid: 2, starred: true }), row({ uid: 3, replied: true }), row({ uid: 4, from: "pal@x.example" })], new Set(["pal@x.example"]), ["replied"]);
+  assert.deepEqual([v.go.map((r) => r.uid), v.held.starred.length, v.held.people.length], [[1, 3], 1, 1]);
+  const both = [row({ from: "pal@x.example", starred: true, replied: true })];
+  assert.equal(sortOut(both, new Set(["pal@x.example"]), ["starred", "replied"]).held.people.length, 1);
+  assert.equal(sortOut(both, new Set(["pal@x.example"]), ["starred", "replied", "people"]).go.length, 1);
+}
+
 console.log("unit tests: all passed");

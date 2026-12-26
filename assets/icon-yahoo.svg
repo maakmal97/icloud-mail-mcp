@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#a06bff"/><stop offset="1" stop-color="#5a17d6"/></linearGradient></defs>
+  <rect width="128" height="128" rx="29" fill="url(#g)"/>
+  <!-- an envelope with a spark: the clean-up -->
+  <rect x="24" y="40" width="80" height="56" rx="10" fill="#fff"/>
+  <path d="M35 53l25 19.500a6.500 6.500 0 0 0 8 0L93 53" fill="none" stroke="#6a24e8" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M97 14c1.600 9 4.400 11.800 13.400 13.400C101.400 29 98.600 31.800 97 40.800 95.400 31.800 92.600 29 83.600 27.400 92.600 25.800 95.400 23 97 14Z" fill="#fff" stroke="#8a4cf5" stroke-width="3" stroke-linejoin="round"/>
+</svg>

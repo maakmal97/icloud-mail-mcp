@@ -1,5 +1,7 @@
 // Gmail-style search text ("from:amy OR from:david newer_than:7d -subject:lunch") as IMAP SEARCH keys.
 import { ImapError, astring } from "./imap";
+import { provider } from "./provider";
+import type { Row } from "./cleanup";
 
 export type Parts = (string | Uint8Array)[];
 
@@ -10,10 +12,12 @@ export interface SearchPlan {
   mailbox?: string;
   /** Exact time limits, which IMAP's whole-day SINCE cannot express. */
   after?: number;
+  /** The same search as a tree, for servers that can't be trusted with all of it. */
+  tree: Node | null;
 }
 
-type Node =
-  | { t: "key"; parts: Parts }
+export type Node =
+  | { t: "key"; parts: Parts; value?: string }
   | { t: "and" | "or"; of: Node[] }
   | { t: "not"; of: Node };
 
@@ -37,7 +41,7 @@ const dayOf = (ms: number) => imapDate(new Date(ms).toISOString().slice(0, 10));
 export const sinceMoment = (ms: number) => `SINCE ${dayOf(ms - DAY)}`;
 
 export function parseQuery(query: string, now = Date.now()): SearchPlan {
-  const plan: SearchPlan = { keys: [] };
+  const plan: SearchPlan = { keys: [], tree: null };
   const s = query;
   let pos = 0;
 
@@ -111,14 +115,14 @@ export function parseQuery(query: string, now = Date.now()): SearchPlan {
     }
     if (s[pos] === '"') {
       const phrase = quoted();
-      return phrase ? key("TEXT ", astring(phrase)) : null;
+      return phrase ? { t: "key", parts: ["TEXT ", astring(phrase)], value: phrase.toLowerCase() } : null;
     }
     const op = /^([a-z0-9_]+):/i.exec(s.slice(pos));
     // "http://…" or "10:30" is text, not an operator.
     if (!op || /^\d+$/.test(op[1]) || s.startsWith("//", pos + op[0].length)) {
       const w = word();
       if (!w) pos++;
-      return w ? key("TEXT ", astring(w)) : null;
+      return w ? { t: "key", parts: ["TEXT ", astring(w)], value: w.toLowerCase() } : null;
     }
     pos += op[0].length;
     const name = op[1].toLowerCase();
@@ -150,7 +154,7 @@ export function parseQuery(query: string, now = Date.now()): SearchPlan {
 
   function operator(name: string, value: string, top: boolean): Node | null {
     if (!value) throw new ImapError(`"${name}:" needs a value.`);
-    const text = (k: string) => key(`${k} `, astring(value));
+    const text = (k: string): Node => ({ t: "key", parts: [`${k} `, astring(value)], value: value.toLowerCase() });
     const v = value.toLowerCase();
     switch (name) {
       case "from": return text("FROM");
@@ -183,11 +187,11 @@ export function parseQuery(query: string, now = Date.now()): SearchPlan {
           unread: "UNSEEN", read: "SEEN", starred: "FLAGGED", flagged: "FLAGGED",
           replied: "ANSWERED", answered: "ANSWERED", unreplied: "UNANSWERED", unanswered: "UNANSWERED",
         };
-        if (!flags[v]) throw new ImapError(`iCloud Mail has no "is:${value}". Use is:unread, read, starred, replied or unreplied.`);
+        if (!flags[v]) throw new ImapError(`${provider.title} has no "is:${value}". Use is:unread, read, starred, replied or unreplied.`);
         return key(flags[v]);
       }
       case "has":
-        if (v !== "attachment") throw new ImapError(`iCloud Mail has no "has:${value}". Use has:attachment.`);
+        if (v !== "attachment") throw new ImapError(`${provider.title} has no "has:${value}". Use has:attachment.`);
         // IMAP can't search for files; mail that carries them is multipart/mixed.
         return key('HEADER Content-Type "multipart/mixed"');
       case "in": case "label": case "mailbox": case "folder":
@@ -196,11 +200,13 @@ export function parseQuery(query: string, now = Date.now()): SearchPlan {
         plan.mailbox = v === "anywhere" ? "*" : value;
         return null;
       default:
-        throw new ImapError(`iCloud Mail search has no "${name}:". It knows ${SUPPORTED}. Put quotes round text that holds a colon.`);
+        throw new ImapError(`${provider.title} search has no "${name}:". It knows ${SUPPORTED}. Put quotes round text that holds a colon.`);
     }
   }
 
-  plan.keys = join(terms("", true).map(render));
+  const all = terms("", true);
+  plan.keys = join(all.map(render));
+  plan.tree = all.length ? and(all) : null;
   return plan;
 }
 
@@ -208,7 +214,52 @@ function join(list: Parts[]): Parts {
   return list.flatMap((p, i) => (i ? [" ", ...p] : p));
 }
 
-function render(n: Node): Parts {
+export const hasNot = (n: Node): boolean => n.t === "not" || (n.t !== "key" && n.of.some(hasNot));
+
+const dayNumber = (d: string) => Date.parse(`${d.replace(/-/g, " ")} UTC`);
+
+/** Whether a message really matches, judged from its headers; undefined when they can't tell. */
+export function fits(n: Node, r: Row): boolean | undefined {
+  if (n.t === "not") {
+    const v = fits(n.of, r);
+    return v === undefined ? v : !v;
+  }
+  if (n.t !== "key") {
+    const all = n.of.map((x) => fits(x, r));
+    const decides = n.t === "or";
+    return all.includes(decides) ? decides : all.includes(undefined) ? undefined : !decides;
+  }
+  const [key, arg] = String(n.parts[0]).split(" ");
+  switch (key) {
+    case "FROM": return `${r.name} <${r.from}>`.toLowerCase().includes(n.value ?? "");
+    case "TO": return r.to.toLowerCase().includes(n.value ?? "");
+    case "CC": return r.cc.toLowerCase().includes(n.value ?? "");
+    case "SUBJECT": return r.subject.toLowerCase().includes(n.value ?? "");
+    case "SINCE": return r.day >= dayNumber(arg);
+    case "BEFORE": return r.day < dayNumber(arg);
+    case "LARGER": return r.size > Number(arg);
+    case "SMALLER": return r.size < Number(arg);
+    case "UNSEEN": return r.unread;
+    case "SEEN": return !r.unread;
+    case "FLAGGED": return r.starred;
+    case "ANSWERED": return r.replied;
+    case "UNANSWERED": return !r.replied;
+    case "HEADER": return arg === "Content-Type" ? r.files : undefined;
+    // Found in the headers it is there; not found, it may still be in the text.
+    case "TEXT": return `${r.name} ${r.from} ${r.to} ${r.cc} ${r.subject}`.toLowerCase().includes(n.value ?? "") || undefined;
+    default: return undefined;
+  }
+}
+
+/** The parts of a search that headers can't confirm. */
+export function onlyTheServerKnows(n: Node): string[] {
+  if (n.t === "not") return onlyTheServerKnows(n.of);
+  if (n.t !== "key") return n.of.flatMap(onlyTheServerKnows);
+  const [key, arg] = String(n.parts[0]).split(" ");
+  return ["TEXT", "BODY", "BCC"].includes(key) || (key === "HEADER" && arg !== "Content-Type") ? [n.value ?? key] : [];
+}
+
+export function render(n: Node): Parts {
   if (n.t === "key") return n.parts;
   if (n.t === "not") return ["NOT (", ...render(n.of), ")"];
   if (n.t === "and") return ["(", ...join(n.of.map(render)), ")"];

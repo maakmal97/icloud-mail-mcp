@@ -1,10 +1,11 @@
-// A small stand-in for iCloud Mail: IMAP on plain TCP with folders that really change, and SMTP
+// A small stand-in for iCloud Mail, or with PROVIDER=yahoo for Yahoo Mail and its oddities: IMAP on plain TCP with folders that really change, and SMTP
 // with real STARTTLS. Every IMAP command is logged so tests can assert what was and wasn't sent.
 import net from "node:net";
 import fs from "node:fs";
 import tls from "node:tls";
 import { conversation, richMessage } from "./fixtures.mjs";
 
+const YAHOO = process.env.PROVIDER === "yahoo";
 const PORT = Number(process.env.FAKE_IMAP_PORT || 1143);
 const LOG = process.env.FAKE_IMAP_LOG || "/tmp/fake-imap.log";
 const USER = "test@example.com";
@@ -13,6 +14,13 @@ const PASS = "test-app-password";
 const crlf = (s) => s.replace(/\r?\n/g, "\r\n");
 const SMTP_PORT = Number(process.env.FAKE_SMTP_PORT || 1587);
 const SMTP_LOG = process.env.FAKE_SMTP_LOG || "/tmp/fake-smtp.json";
+
+/** What a folder shows through this connection: Yahoo hides all but the newest from its usual server. */
+const FOLDER_LIMIT = 10_000;
+const PER_COMMAND = 1000;
+const PER_MOVE = 300;
+const YAHOO_NAMES = { INBOX: "Inbox", "Deleted Messages": "Trash", "Sent Messages": "Sent", Drafts: "Draft", Junk: "Bulk" };
+const YAHOO_USE = { Trash: "\\Trash", Sent: "\\Sent", Draft: "\\Drafts", Bulk: "\\Junk", Archive: "\\Archive" };
 
 const seedMail = () => ({
   INBOX: [
@@ -84,14 +92,34 @@ const withInbox = () => {
   const mail = seedMail();
   mail.INBOX.unshift(...conversation.inbox.map(plain));
   mail["Deleted Messages"].push(...conversation.trash.map(plain));
-  return mail;
+  if (!YAHOO) return mail;
+  const renamed = Object.fromEntries(Object.entries(mail).map(([k, v]) => [YAHOO_NAMES[k] ?? k, v]));
+  renamed.Adverts = adverts(12_000);
+  return renamed;
 };
+
+/** Years of mail: three shops, a few receipts, a friend, some of it starred or answered. */
+function adverts(n) {
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const shops = [["Shop A", "news@shop-a.example"], ["Shop B", "deals@mail.shop-b.example"], ["Shop C", "hello@shop-c.example"]];
+  return Array.from({ length: n }, (_, i) => {
+    const uid = i + 1;
+    const d = new Date(Date.UTC(2015, 0, 1) + i * 8 * 3_600_000);
+    const date = `${d.getUTCDate()}-${months[d.getUTCMonth()]}-${d.getUTCFullYear()} ${String(d.getUTCHours()).padStart(2, "0")}:00:00 +0000`;
+    const [name, from] = uid % 500 === 0 ? ["Ali", "ali@builder.example"] : shops[i % 3];
+    const subject = uid % 500 === 0 ? "Lunch?" : uid % 400 === 0 ? `Your receipt ${uid}` : `Sale number ${uid}`;
+    const list = uid % 500 === 0 ? "" : `List-Unsubscribe: <mailto:leave@shop.example?subject=out>, <https://shop.example/u/${uid}>\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\n`;
+    return { uid, date, flags: uid % 700 === 0 ? "\\Flagged" : uid % 900 === 0 ? "\\Seen \\Answered" : uid % 2 ? "\\Seen" : "", raw: crlf(`From: ${name} <${from}>\nTo: test@example.com\nSubject: ${subject}\nDate: ${d.toUTCString()}\n${list}\nBuy ${uid % 3 ? "shoes" : "hats"}.\n`) };
+  });
+}
 
 
 let mail = withInbox();
-let caps = "IMAP4rev1 MOVE UIDPLUS";
+const CAPS = YAHOO ? "IMAP4rev1 MOVE UIDPLUS OBJECTID MESSAGELIMIT=1000" : "IMAP4rev1 MOVE UIDPLUS";
+let caps = CAPS;
 const nextUid = {};
-const uidFor = (box) => (nextUid[box] = Math.max(nextUid[box] ?? 0, ...mail[box].map((m) => m.uid), 1000) + 1);
+let validity = 1;
+const uidFor = (box) => (nextUid[box] = Math.max(nextUid[box] ?? 0, mail[box].reduce((n, m) => Math.max(n, m.uid), 0), 1000) + 1);
 
 const log = (line) => fs.appendFileSync(LOG, line + "\n");
 
@@ -138,6 +166,19 @@ const field = (raw, name) => unfolded(raw).filter((l) => l.toLowerCase().startsW
 const words = (v) => v.replace(/=\?utf-8\?([bq])\?([^?]*)\?=/gi, (_m, e, t) => (e.toLowerCase() === "b" ? Buffer.from(t, "base64") : Buffer.from(t.replace(/_/g, " ").replace(/=([0-9A-F]{2})/gi, (_x, h) => String.fromCharCode(parseInt(h, 16))), "latin1")).toString("utf8")).toLowerCase();
 const day = (d) => Date.parse(`${d.replace(/^(\d+)-(\w+)-(\d+).*/, "$1 $2 $3")} UTC`);
 
+/** "1:5,9,12:*" as a test. */
+function uidSet(text) {
+  const single = new Set();
+  const ranges = [];
+  for (const p of String(text).split(",")) {
+    const [a, b] = p.split(":").map((x) => (x === "*" ? Infinity : Number(x)));
+    if (b === undefined) single.add(a);
+    else ranges.push([Math.min(a, b), Math.max(a, b)]);
+  }
+  return (uid) => single.has(uid) || ranges.some(([a, b]) => uid >= a && uid <= b);
+}
+const threadOf = (m) => (/^Subject: (Re: )?Site visit/m.test(m.raw) ? "T-1" : `U-${m.uid}`);
+
 function matcher(t) {
   let i = 0;
   const one = () => {
@@ -148,7 +189,8 @@ function matcher(t) {
     switch (k.toUpperCase()) {
       case "ALL": return () => true;
       case "OR": { const a = one(); const b = one(); return (m) => a(m) || b(m); }
-      case "NOT": { const a = one(); return (m) => !a(m); }
+      case "NOT": { const a = one(); return YAHOO ? () => true : (m) => !a(m); } // Yahoo ignores NOT.
+      case "THREADID": { const v = t[i++]; return (m) => threadOf(m) === v; }
       case "FROM": case "TO": case "CC": case "BCC": case "SUBJECT": return has(k);
       case "HEADER": return has(str(t[i++]));
       case "TEXT": case "BODY": { const v = utf8(t[i++]); return (m) => (words(m.raw) + m.raw.toLowerCase()).includes(v); }
@@ -156,7 +198,7 @@ function matcher(t) {
       case "BEFORE": { const v = day(t[i++]); return (m) => day(m.date) < v; }
       case "LARGER": { const v = Number(t[i++]); return (m) => m.raw.length > v; }
       case "SMALLER": { const v = Number(t[i++]); return (m) => m.raw.length < v; }
-      case "UID": { const v = String(t[i++]).split(",").map(Number); return (m) => v.includes(m.uid); }
+      case "UID": { const v = uidSet(t[i++]); return (m) => v(m.uid); }
       case "SEEN": return flag("\\Seen", true);
       case "UNSEEN": return flag("\\Seen", false);
       case "FLAGGED": return flag("\\Flagged", true);
@@ -187,6 +229,7 @@ function structure(raw) {
 
 function fetchItems(msg, seq, spec) {
   const parts = [`UID ${msg.uid}`];
+  if (spec.includes("THREADID")) parts.push(`THREADID (${threadOf(msg)})`);
   const lit = (name, v) => parts.push(`${name} {${Buffer.byteLength(v)}}\r\n${v}`);
   if (spec.includes("FLAGS")) parts.push(`FLAGS (${msg.flags})`);
   if (spec.includes("INTERNALDATE")) parts.push(`INTERNALDATE "${msg.date}"`);
@@ -204,13 +247,14 @@ function fetchItems(msg, seq, spec) {
   return `* ${seq} FETCH (${parts.join(" ")})\r\n`;
 }
 
-const server = net.createServer((sock) => {
+const listener = (deep) => (sock) => {
   let buf = Buffer.alloc(0);
   let segments = [];
   let need = 0;
   let selected = null;
   let writable = false;
   let authed = false;
+  const seen = (box) => (YAHOO && !deep ? mail[box].slice(-FOLDER_LIMIT) : mail[box]);
   sock.write("* OK [CAPABILITY IMAP4rev1] fake ready\r\n");
 
   function handle(segs) {
@@ -222,15 +266,17 @@ const server = net.createServer((sock) => {
     const say = (t) => sock.write(`* ${t}\r\n`);
     const ok = (t = "done") => sock.write(`${tag} OK ${t}\r\n`);
     const no = (t) => sock.write(`${tag} NO ${t}\r\n`);
-    const boxOf = (t) => (str(t).toUpperCase() === "INBOX" ? "INBOX" : str(t));
-    const picked = () => { const want = more[0].split(",").map(Number); return mail[selected].filter((m) => want.includes(m.uid)); };
+    const boxOf = (t) => (str(t).toUpperCase() === "INBOX" ? (YAHOO ? "Inbox" : "INBOX") : str(t));
+    const picked = (most = Infinity) => { const want = uidSet(more[0]); const all = seen(selected).filter((m) => want(m.uid)); return YAHOO ? all.slice(-most) : all; };
     const copyTo = (msgs, box) => {
       const pairs = msgs.map((m) => { const n = uidFor(box); mail[box].push({ ...m, uid: n }); return [m.uid, n]; });
       return `[COPYUID 1 ${pairs.map((p) => p[0]).join(",")} ${pairs.length > 1 ? `${pairs[0][1]}:${pairs.at(-1)[1]}` : pairs[0][1]}]`;
     };
 
     // Two commands for the tests themselves.
-    if (verb === "XRESET") { mail = withInbox(); caps = "IMAP4rev1 MOVE UIDPLUS"; return ok(); }
+    if (verb === "XRESET") { mail = withInbox(); caps = CAPS; return ok(); }
+    if (verb === "XVALIDITY") { validity++; return ok(); }
+    if (verb === "XSTAR") { mail[str(more[0])].find((m) => m.uid === Number(more[1])).flags += " \\Flagged"; return ok(); }
     if (verb === "XCAPS") { caps = more.join(" "); return ok(); }
 
     if (verb === "LOGIN") {
@@ -243,10 +289,10 @@ const server = net.createServer((sock) => {
       case "CAPABILITY": say(`CAPABILITY ${caps}`); return ok();
       case "LIST":
         say('LIST (\\Noselect \\HasChildren) "/" "Parent"');
-        for (const name of Object.keys(mail)) say(`LIST (\\HasNoChildren${name === "Deleted Messages" ? " \\Trash" : name === "Sent Messages" ? " \\Sent" : ""}) "/" "${name}"`);
+        for (const name of Object.keys(mail)) if (YAHOO) say(`LIST (\\HasNoChildren${YAHOO_USE[name] ? ` ${YAHOO_USE[name]}` : ""}) "/" "${name}"`); else say(`LIST (\\HasNoChildren${name === "Deleted Messages" ? " \\Trash" : name === "Sent Messages" ? " \\Sent" : ""}) "/" "${name}"`);
         return ok();
       case "STATUS": {
-        const box = mail[boxOf(more[0])];
+        const box = seen(boxOf(more[0]));
         say(`STATUS "${str(more[0])}" (MESSAGES ${box.length} UNSEEN ${box.filter((m) => !m.flags.includes("\\Seen")).length})`);
         return ok();
       }
@@ -254,11 +300,13 @@ const server = net.createServer((sock) => {
         selected = boxOf(more[0]);
         writable = verb === "SELECT";
         if (!mail[selected]) return no("Mailbox does not exist");
-        say(`${mail[selected].length} EXISTS`);
+        say(`${seen(selected).length} EXISTS`);
+        say(`OK [UIDVALIDITY ${validity}] UIDs valid`);
         return ok(`[READ-${writable ? "WRITE" : "ONLY"}] done`);
       case "CREATE": mail[str(more[0])] = []; return ok();
       case "APPEND": {
         const box = boxOf(more[0]);
+        if (YAHOO && !str(more.at(-1)).endsWith("\r\n")) return no("[CLIENTBUG] Additional arguments found");
         const n = uidFor(box);
         mail[box].push({ uid: n, flags: more[1].join(" "), date: "20-Dec-2026 12:00:00 +0800", raw: str(more.at(-1)) });
         return ok(`[APPENDUID 1 ${n}] APPEND completed`);
@@ -266,7 +314,9 @@ const server = net.createServer((sock) => {
       case "UID SEARCH": {
         const keys = str(more[0]).toUpperCase?.() === "CHARSET" ? more.slice(2) : more;
         try {
-          say(`SEARCH ${mail[selected].filter(matcher(keys)).map((m) => m.uid).join(" ")}`);
+          const hits = seen(selected).filter(matcher(keys)).map((m) => m.uid);
+          // Yahoo gives the newest 1,000, newest first, and here says nothing of the rest.
+          say(`SEARCH ${(YAHOO ? hits.slice(-PER_COMMAND).reverse() : hits).join(" ")}`);
           return ok();
         } catch (err) {
           return sock.write(`${tag} BAD ${err.message}\r\n`);
@@ -274,9 +324,9 @@ const server = net.createServer((sock) => {
       }
       case "FETCH": case "UID FETCH": {
         const [a, b] = more[0].split(":").map(Number);
-        const wanted = uid ? picked() : mail[selected].filter((_, i) => i + 1 >= a && i + 1 <= (b || a));
+        const wanted = uid ? picked(PER_COMMAND) : seen(selected).filter((_, i) => i + 1 >= a && i + 1 <= (b || a));
         const spec = shown.toUpperCase();
-        for (const m of wanted) sock.write(fetchItems(m, mail[selected].indexOf(m) + 1, spec));
+        sock.write(wanted.map((m, i) => fetchItems(m, i + 1, spec)).join(""));
         return ok();
       }
     }
@@ -291,9 +341,11 @@ const server = net.createServer((sock) => {
         return ok();
       case "UID COPY": return ok(`${copyTo(picked(), boxOf(more[1]))} copied`);
       case "UID MOVE": {
-        const msgs = picked();
+        const msgs = picked(PER_MOVE);
+        if (!msgs.length) return ok();
         say(`OK ${copyTo(msgs, boxOf(more[1]))} moved`);
-        mail[selected] = mail[selected].filter((m) => !msgs.includes(m));
+        const gone = new Set(msgs);
+        mail[selected] = mail[selected].filter((m) => !gone.has(m));
         return ok("Move completed");
       }
       case "UID EXPUNGE": {
@@ -332,7 +384,7 @@ const server = net.createServer((sock) => {
     }
   });
   sock.on("error", () => {});
-});
+};
 
 // ---- SMTP with STARTTLS -----------------------------------------------------
 
@@ -356,6 +408,8 @@ function smtp(sock, encrypted) {
         sent.push({ ...envelope, raw });
         fs.writeFileSync(SMTP_LOG, JSON.stringify(sent));
         if (/^Subject: vanish/m.test(raw)) return sock.destroy();
+        // Yahoo may file sent mail itself, a moment later.
+        if (YAHOO) setTimeout(() => mail.Sent.push({ uid: uidFor("Sent"), flags: "\\Seen", date: "20-Dec-2026 12:00:00 +0800", raw }), 1000);
         say("250 2.0.0 Ok: queued");
         continue;
       }
@@ -388,5 +442,6 @@ function smtp(sock, encrypted) {
 
 fs.writeFileSync(LOG, "");
 fs.writeFileSync(SMTP_LOG, "[]");
-server.listen(PORT, "127.0.0.1", () => console.log(`fake imap on ${PORT}`));
+net.createServer(listener(false)).listen(PORT, "127.0.0.1", () => console.log(`fake imap on ${PORT}`));
+if (process.env.FAKE_DEEP_PORT) net.createServer(listener(true)).listen(Number(process.env.FAKE_DEEP_PORT), "127.0.0.1");
 net.createServer((sock) => { sock.write("220 fake ESMTP\r\n"); smtp(sock, false); }).listen(SMTP_PORT, "127.0.0.1", () => console.log(`fake smtp on ${SMTP_PORT}`));

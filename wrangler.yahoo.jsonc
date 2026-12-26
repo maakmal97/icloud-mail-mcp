@@ -1,0 +1,22 @@
+{
+  // The same code as wrangler.jsonc, serving the owner's Yahoo mailbox.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "yahoo-mail-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-19",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  // Going through thousands of messages takes more than the usual 30 seconds' allowance at worst.
+  "limits": { "cpu_ms": 60000 },
+  "kv_namespaces": [
+    { "binding": "OAUTH_KV", "id": "d0cab65e13f941bf967de360942e6097" }
+  ],
+  "vars": {
+    "PROVIDER": "yahoo",
+    "PUBLIC_URL": "https://yahoo-mail-mcp.qyts8mh72kyg.workers.dev",
+    "ALLOWED_REDIRECT_HOSTS": "claude.ai,claude.com"
+  }
+  // Secrets (never in this file): YAHOO_EMAIL, YAHOO_APP_PASSWORD, ACCESS_PASSWORD
+}
