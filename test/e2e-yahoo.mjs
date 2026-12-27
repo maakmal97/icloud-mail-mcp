@@ -56,6 +56,11 @@ export default async function yahoo({ call, parsed, check, control, box }) {
   // One old message, on the server that hides it
   let one = await tool("move_messages", { ...ADV, uids: [8, 10_997, 99_999], to: "archive" });
   check("moving old and new mail together", one.moved.length === 2 && one.not_found.join() === "99999", JSON.stringify(one));
+  const few = await tool("move_messages", { ...ADV, uids: [11_001, 11_003, 11_004], to: "archive" });
+  const seen = [];
+  for (const m of few.moved) seen.push((await tool("read_message", { mailbox: "Archive", uid: m.new_uid })).subject);
+  check("each message is named with the number it really got", seen.join() === "Sale number 11001,Sale number 11003,Sale number 11004", seen.join());
+  await tool("move_messages", { mailbox: "Archive", uids: few.moved.map((m) => m.new_uid), to: "Adverts" });
   one = await tool("move_messages", { mailbox: "Archive", uids: one.moved.map((m) => m.new_uid), to: "Adverts" });
   const back = new Set(one.moved.map((m) => m.new_uid));
   check("and back", back.size === 2);
