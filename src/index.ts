@@ -26,7 +26,7 @@ import { type Protection, oneClick } from "./cleanup";
 import { ICONS_FOR } from "./icon";
 import { BATCH, type CleanUpPlan, type MailConfig, type MailSession, withMail } from "./mail";
 import { type SendConfig, saveDraft, sendDraft, sendNew } from "./outgoing";
-import { provider, useProvider } from "./provider";
+import { provider, useProvider, wantsTls } from "./provider";
 import { pageOf } from "./text";
 
 export interface Env {
@@ -82,7 +82,7 @@ function mailConfig(env: Env, deep = false): MailConfig {
   const { user, password } = account(env);
   const hostname = env.IMAP_HOST || (deep && provider.deepImapHost) || provider.imapHost;
   const port = Number((deep && env.IMAP_DEEP_PORT) || env.IMAP_PORT || 993);
-  const tls = env.IMAP_TLS !== "off";
+  const tls = wantsTls(env.IMAP_TLS, hostname);
   return {
     user,
     password,
@@ -102,7 +102,7 @@ function sendConfig(env: Env): SendConfig {
   const mail = mailConfig(env);
   const hostname = env.SMTP_HOST || provider.smtpHost;
   const port = Number(env.SMTP_PORT || 587);
-  const tls = env.SMTP_TLS !== "off";
+  const tls = wantsTls(env.SMTP_TLS, hostname);
   const wrap = (socket: Socket) => ({ readable: socket.readable, writable: socket.writable, close: () => socket.close() });
   return {
     mail,
@@ -572,7 +572,7 @@ function createServer(env: Env, scopes: string[]) {
       {
         title: "Send an email",
         description:
-          `Sends an email from the owner's ${ID === "yahoo" ? "Yahoo" : "iCloud"} address straight away: a new message, a reply (reply_to) or a forward (forward). It cannot be taken back, so send only what the owner has agreed to. Always name the recipients in \`to\`, for a reply as well: use the original's reply_to, or else its from. A copy is saved in Sent. If the result says it may have been sent, check Sent before trying again.`,
+          `Sends an email from the owner's ${ID === "yahoo" ? "Yahoo" : "iCloud"} address straight away: a new message, a reply (reply_to) or a forward (forward). It cannot be taken back, so send only what the owner has agreed to. Always name the recipients in \`to\`, for a reply as well: use the original's reply_to, or else its from. A copy is saved in Sent. If the result says it may have been sent, ${provider.mayFileSent ? "check Sent and ask the recipient" : "no copy was saved, so ask the recipient"} before trying again.`,
         inputSchema: z.object({
           to: PEOPLE.min(1).describe('Addresses, each "name@example.com" or "Name <name@example.com>".'),
           subject: z.string().max(900).optional().describe("Needed for a new message. Left out of a reply or forward, it follows the original."),

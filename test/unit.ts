@@ -5,6 +5,7 @@ import { copyUids, fileNames, fetchMap } from "../src/mail";
 import { buildMessage, encodeWords, parseAddress, quotedPrintable, rewriteHeader, uniqueAddresses } from "../src/compose";
 import { type Row, headerFields, isBulkHeader, mainDomain, oneClick, peopleIn, publicHttps, senderKey, signed, sortOut, summarise, wayOut } from "../src/cleanup";
 import { fits, hasNot, imapDate, onlyTheServerKnows, parseQuery } from "../src/query";
+import { useProvider, wantsTls } from "../src/provider";
 import { dotStuff, sendMail } from "../src/smtp";
 import { baseSubject, groupThreads, withoutQuoted } from "../src/threads";
 import PostalMime from "postal-mime";
@@ -72,7 +73,7 @@ const client = new ImapClient({
   writable: new WritableStream({ write: (c) => void sent.push(new TextDecoder().decode(c)) }),
   close: () => {},
 });
-const refuse = async (parts: string[], verb: string) =>
+const refuse = async (parts: (string | Uint8Array)[], verb: string) =>
   assert.rejects(() => client.command(parts, verb), /Refusing|declared verb/);
 await refuse(["UID STORE 1 +FLAGS (\\Deleted)"], "UID STORE");
 await refuse(["SELECT INBOX"], "SELECT");
@@ -134,7 +135,7 @@ assert.equal(q(""), "");
 assert.equal(q('from:"a\\" DELETE"'), 'FROM "a\\\\" TEXT "DELETE"');
 assert.equal(parseQuery("newer_than:3h", NOW).after, NOW - 3 * 3_600_000);
 assert.equal(parseQuery("in:sent x", NOW).mailbox, "sent");
-for (const wrong of ["in:inbox OR from:x", "-in:inbox", "newer_than:3h OR a", "is:snoozed", "has:drive", "filename:x", "from:", "after:2026-02-30"]) assert.throws(() => parseQuery(wrong, NOW), undefined, wrong);
+for (const wrong of ["in:inbox OR from:x", "-in:inbox", "newer_than:3h OR a", "is:snoozed", "has:drive", "filename:x", "from:", "after:2026-02-30"]) assert.throws(() => parseQuery(wrong, NOW), Error, wrong);
 
 // Conversations
 assert.equal(baseSubject("Re: FW: RE[2]: Lunch  plan"), "Lunch plan");
@@ -152,7 +153,7 @@ assert.equal(withoutQuoted("On balance I agree.\nThanks"), "On balance I agree.\
 
 // Building mail
 assert.deepEqual(parseAddress('"Tan, Mei" <mei@client.example>'), { name: "Tan, Mei", address: "mei@client.example" });
-for (const wrong of ["", "mei", "a@b", "a@b.example, c@d.example", "a@b.example\r\nBcc: x@y.example", "x <a@b.example> y", "a b@c.example", "a@-b.example"]) assert.throws(() => parseAddress(wrong), undefined, wrong);
+for (const wrong of ["", "mei", "a@b", "a@b.example, c@d.example", "a@b.example\r\nBcc: x@y.example", "x <a@b.example> y", "a b@c.example", "a@-b.example"]) assert.throws(() => parseAddress(wrong), Error, wrong);
 assert.deepEqual(uniqueAddresses(["A <a@b.example>", "a@B.example", "me@b.example"], ["me@b.example"]), ["A <a@b.example>"]);
 assert.ok(encodeWords("é".repeat(100)).split("\r\n ").every((w) => w.length <= 75));
 assert.ok(quotedPrintable(`${"é".repeat(200)} \n`).split("\r\n").every((l) => l.length <= 76 && !l.endsWith(" ")));
@@ -170,6 +171,43 @@ assert.ok(quotedPrintable(`${"é".repeat(200)} \n`).split("\r\n").every((l) => l
 const plainText = (b: Uint8Array) => new TextDecoder("latin1").decode(b);
 assert.equal(plainText(rewriteHeader(enc.encode("X-Apple-A: 1\nTo: a\n b\nBcc: c,\n\td\n\nBcc: body\n"), ["bcc", "x-apple-*"], ["Date: now"])), "Date: now\r\nTo: a\r\n b\r\n\r\nBcc: body\n");
 assert.equal(plainText(dotStuff(enc.encode(".a\n..b\r\nc.\n."))), "..a\r\n...b\r\nc.\r\n..\r\n.\r\n");
+// The same answer as the rule written out in words, for any mix of dots and line ends, in a copy no longer than itself
+{
+  const byRule = (s: string) => {
+    const t = s.replace(/\r\n|\r|\n/g, "\r\n").replace(/(^|\r\n)\./g, "$1..");
+    return `${t}${t === "" || t.endsWith("\r\n") ? "" : "\r\n"}.\r\n`;
+  };
+  let seed = 7;
+  const next = () => (seed = (seed * 1103515245 + 12345) % 2147483648);
+  for (const s of ["", ".", "\r", "\n", "\r\n", "a\r", "\r\r\n\n.", "..\r.\n.\r\n.", ...Array.from({ length: 400 }, () => Array.from({ length: next() % 40 }, () => ".\r\na b"[next() % 7]).join(""))]) {
+    const out = dotStuff(Uint8Array.from(s, (c) => c.charCodeAt(0)));
+    assert.equal(plainText(out), byRule(s), JSON.stringify(s));
+    assert.equal(out.buffer.byteLength, out.byteLength, `a copy as long as the answer for ${JSON.stringify(s)}`);
+  }
+}
+
+// An id chosen by whoever wrote the answered message goes out only as printable ASCII that fits a line
+{
+  const odd = ["<a\u0000b@x.example>", "<café@x.example>", `<${"a".repeat(1200)}@x.example>`];
+  const { raw } = buildMessage({ from: "me@b.example", to: ["mei@client.example"], cc: [], bcc: [], subject: "Re: x", text: "x", inReplyTo: odd[0], references: ["<visit-1@client.example>", ...odd], files: [{ filename: "p.png", mime_type: "image/png", bytes: enc.encode("x"), content_id: "p\u0000q@x.example" }] });
+  const text = plainText(raw);
+  assert.ok(!/^In-Reply-To:/m.test(text), "an id with a NUL is not written");
+  assert.ok(/^References: <visit-1@client\.example>\r$/m.test(text), "the plain id stays, alone");
+  assert.ok(!/^Content-ID:/m.test(text), "nor is a picture's id");
+  assert.ok(text.split("\r\n").every((l) => l.length <= 998 && !/[^\x20-\x7e]/.test(l)), "every line is printable and fits");
+  const kept = plainText(buildMessage({ from: "me@b.example", to: ["mei@client.example"], cc: [], bcc: [], subject: "Re: x", text: "x", inReplyTo: "<visit-3@client.example>", references: ["<visit-1@client.example>", "<visit-3@client.example>"], files: [{ filename: "p.png", mime_type: "image/png", bytes: enc.encode("x"), content_id: "<p1@x.example>" }] }).raw);
+  assert.ok(/^In-Reply-To: <visit-3@client\.example>\r$/m.test(kept) && /^References: <visit-1@client\.example>\r\n <visit-3@client\.example>\r$/m.test(kept) && /^Content-ID: <p1@x\.example>\r$/m.test(kept), "ordinary ids are written as before");
+  // A long id that still fits its line is somebody's real one: it is kept, so the reply stays in its conversation.
+  const long = `<${"a".repeat(880)}@x.example>`;
+  const far = plainText(buildMessage({ from: "me@b.example", to: ["mei@client.example"], cc: [], bcc: [], subject: "Re: x", text: "x", inReplyTo: long, references: [long], files: [] }).raw);
+  assert.ok(far.includes(`In-Reply-To: ${long}\r\n`) && far.split("\r\n").every((l) => l.length <= 998), "a long id that fits is kept");
+}
+
+// Encryption can be switched off for the local test server and for nothing else
+assert.equal(wantsTls(undefined, "imap.mail.me.com"), true);
+assert.equal(wantsTls("on", "127.0.0.1"), true);
+for (const local of ["127.0.0.1", "localhost", "LOCALHOST", "::1", "[::1]"]) assert.equal(wantsTls("off", local), false, local);
+for (const far of ["imap.mail.me.com", "smtp.mail.yahoo.com", "localhost.evil.example", "127.0.0.1.evil.example", "10.0.0.5", ""]) assert.throws(() => wantsTls("off", far), /local test server/, far);
 
 // Server answers
 assert.deepEqual([...copyUids(["[COPYUID 9 4,7:9 20:23] done"])], [[4, 20], [7, 21], [8, 22], [9, 23]]);
@@ -191,6 +229,34 @@ assert.equal(copyUids(["done"]).size, 0);
   };
   await assert.rejects(sendMail({ user: "u", password: "p", connect: () => refusing }, "a@b.example", ["c@d.example"], enc.encode("x")), /Not sent.*454/);
   assert.ok(!lines.some((l) => l.startsWith("AUTH")), "no sign-in without TLS");
+}
+
+// A lost answer sends the owner to Sent only where the service files sent mail by itself
+{
+  const lost = () => {
+    let ctl!: ReadableStreamDefaultController<Uint8Array>;
+    let inData = false;
+    return {
+      readable: new ReadableStream<Uint8Array>({ start: (c) => { ctl = c; c.enqueue(enc.encode("220 hi\r\n")); } }),
+      writable: new WritableStream<Uint8Array>({
+        write: (chunk) => {
+          const l = new TextDecoder().decode(chunk);
+          // The message is taken, and the line drops before the answer.
+          if (inData) return void (l === ".\r\n" && ctl.close());
+          inData = l.startsWith("DATA");
+          ctl.enqueue(enc.encode(l.startsWith("AUTH") ? "235 ok\r\n" : inData ? "354 go\r\n" : "250 ok\r\n"));
+        },
+      }),
+      close: () => {},
+    };
+  };
+  const said = () => sendMail({ user: "u", password: "p", connect: lost }, "a@b.example", ["c@d.example"], enc.encode("x")).then(() => "sent", (e: Error) => e.message);
+  const onICloud = await said();
+  assert.ok(/It may have been sent/.test(onICloud) && /No copy was saved in Sent/.test(onICloud) && !/your Sent folder/.test(onICloud), onICloud);
+  useProvider("yahoo");
+  const onYahoo = await said();
+  useProvider("icloud");
+  assert.ok(/It may have been sent/.test(onYahoo) && /your Sent folder/.test(onYahoo), onYahoo);
 }
 
 // Clean-up: headers, who may go, and leaving a list

@@ -76,9 +76,24 @@ class Wire {
 
 /** CRLF line ends, and a second dot before any line that starts with one. */
 export function dotStuff(raw: Uint8Array): Uint8Array {
-  const out = new Uint8Array(raw.byteLength * 2 + 5);
-  let n = 0;
+  // Counted first, so the copy is as long as the answer: twice the message is too much to hold for a large one.
+  let size = 3;
   let lineStart = true;
+  for (let i = 0; i < raw.byteLength; i++) {
+    const b = raw[i];
+    if (b === 13 || b === 10) {
+      if (b === 13 && raw[i + 1] === 10) i++;
+      size += 2;
+      lineStart = true;
+    } else {
+      size += lineStart && b === 46 ? 2 : 1;
+      lineStart = false;
+    }
+  }
+  if (!lineStart) size += 2;
+  const out = new Uint8Array(size);
+  let n = 0;
+  lineStart = true;
   for (let i = 0; i < raw.byteLength; i++) {
     const b = raw[i];
     if (b === 13) {
@@ -103,7 +118,7 @@ export function dotStuff(raw: Uint8Array): Uint8Array {
     out[n++] = 10;
   }
   out.set([46, 13, 10], n);
-  return out.subarray(0, n + 3);
+  return out;
 }
 
 /** Sends to every recipient or to none. */
@@ -148,8 +163,12 @@ export async function sendMail(cfg: SmtpConfig, from: string, recipients: string
     ]);
   } catch (err) {
     const why = err instanceof Error ? err.message : String(err);
+    // The copy in Sent is written after a send that answered, so here only a service that files sent mail itself has one.
+    const next = provider.mayFileSent
+      ? "It may have been sent: check with the recipient or your Sent folder before sending it again."
+      : "It may have been sent. No copy was saved in Sent, so Sent cannot tell you: ask the recipient before sending it again.";
     throw handedOver
-      ? new SmtpError(`The connection failed just as the message was handed over (${why}). It may have been sent: check with the recipient or your Sent folder before sending it again.`, true)
+      ? new SmtpError(`The connection failed just as the message was handed over (${why}). ${next}`, true)
       : new SmtpError(`Not sent. ${why}`);
   } finally {
     clearTimeout(timer);
