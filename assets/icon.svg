@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4db5ff"/><stop offset="1" stop-color="#0a63e0"/></linearGradient></defs>
-  <rect width="128" height="128" rx="29" fill="url(#g)"/>
-  <!-- a cloud, with the flap of an envelope across it -->
-  <path d="M38 96a22 22 0 0 1-4.500-43.500A31 31 0 0 1 93 47.500 24.500 24.500 0 0 1 91.500 96Z" fill="#fff"/>
-  <path d="M39 62l22.500 17.500a5 5 0 0 0 6 0L90 62" fill="none" stroke="#0f6fe8" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
-</svg>

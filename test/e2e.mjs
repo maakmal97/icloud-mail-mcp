@@ -130,6 +130,9 @@ check("initialize", res.status === 200 && !!res.body?.result?.serverInfo, JSON.s
     const icon = await fetch(new URL(p, BASE));
     const head = new Uint8Array(await icon.arrayBuffer());
     check(`${p} is a picture`, icon.status === 200 && icon.headers.get("content-type") === "image/png" && head[0] === 0x89 && head[1] === 0x50);
+    // A PNG's width stands in its bytes 16 to 19 and its kind in byte 25: 2 has nothing clear, as a home screen wants, and 6 has clear corners.
+    const want = p.startsWith("/favicon") ? [32, 6] : [180, 2];
+    check(`${p} is ${want[0]}px, ${want[1] === 2 ? "square and solid" : "with clear corners"}`, new DataView(head.buffer).getUint32(16) === want[0] && head[25] === want[1]);
   }
 }
 res = await rpc("tools/list", {});
