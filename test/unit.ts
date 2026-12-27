@@ -11,6 +11,7 @@ import { baseSubject, groupThreads, withoutQuoted } from "../src/threads";
 import PostalMime from "postal-mime";
 import { toBase64 } from "../src/attachments";
 import { htmlToText, shortenLinks, tidy } from "../src/text";
+import { type Counter, type Tries, giveBack, judge, take } from "../src/tries";
 
 const enc = new TextEncoder();
 // Tokenizer: brackets with spaces and literals
@@ -307,6 +308,61 @@ assert.equal(copyUids(["done"]).size, 0);
   const both = [row({ from: "pal@x.example", starred: true, replied: true })];
   assert.equal(sortOut(both, new Set(["pal@x.example"]), ["starred", "replied"]).held.people.length, 1);
   assert.equal(sortOut(both, new Set(["pal@x.example"]), ["starred", "replied", "people"]).go.length, 1);
+}
+
+// Tries at the passphrase: five an hour from one address, twenty a day in all
+{
+  const HOUR = 3_600_000;
+  const NOON = Date.UTC(2026, 0, 1, 12);
+  /** Takes up to n tries and says how many were let through. */
+  const run = (tries: Tries | undefined, address: (i: number) => string, n: number, now: number) => {
+    let through = 0;
+    for (let i = 0; i < n; i++) {
+      const next = take(tries, address(i), now);
+      if (next) [tries, through] = [next, through + 1];
+    }
+    return { tries: tries!, through };
+  };
+  const a = run(undefined, () => "a", 9, NOON);
+  assert.equal(a.through, 5);
+  assert.equal(run(a.tries, () => "b", 9, NOON).through, 5);
+  assert.equal(run(a.tries, () => "a", 9, NOON + HOUR - 1).through, 0);
+  assert.equal(run(a.tries, () => "a", 9, NOON - HOUR).through, 0, "a clock that slips back clears nothing");
+  const later = run(a.tries, () => "a", 9, NOON + HOUR);
+  assert.deepEqual([later.through, later.tries.inAll], [5, 10], "a new hour, the same day");
+  const many = run(later.tries, (i) => `x${i}`, 99, NOON + HOUR);
+  assert.equal(many.through, 10);
+  assert.equal(run(many.tries, () => "new", 9, NOON + 11 * HOUR).through, 0, "shut for the rest of the day");
+  assert.equal(run(many.tries, () => "new", 9, NOON + 12 * HOUR).through, 5);
+
+  // Given back to the hour and day it was taken from, and to no other
+  const back = giveBack(a.tries, "a", a.tries);
+  assert.deepEqual([back.byAddress.get("a"), back.inAll], [4, 4]);
+  const once = take(undefined, "a", NOON)!;
+  assert.deepEqual([giveBack(once, "a", once).byAddress.size, giveBack(once, "a", once).inAll], [0, 0]);
+  const old = giveBack(later.tries, "a", a.tries);
+  assert.deepEqual([old.byAddress.get("a"), old.inAll], [5, 9]);
+  const nextDay = run(a.tries, () => "a", 2, NOON + 12 * HOUR).tries;
+  assert.deepEqual([giveBack(nextDay, "a", a.tries).byAddress.get("a"), giveBack(nextDay, "a", a.tries).inAll], [2, 2]);
+
+  // The passphrase is looked at only after the try is counted
+  const said: string[] = [];
+  const counter = (over: Partial<Counter> = {}): Counter => ({
+    take: async () => (said.push("take"), { hour: 1, day: 1 }),
+    giveBack: async () => void said.push("back"),
+    ...over,
+  });
+  const trying = async (get: () => Counter, right: boolean) => {
+    said.length = 0;
+    return `${await judge(get, "a", async () => (said.push("compare"), right))}: ${said.join()}`;
+  };
+  const broken = () => Promise.reject(new Error("no"));
+  assert.equal(await trying(() => counter(), true), "right: take,compare,back");
+  assert.equal(await trying(() => counter(), false), "wrong: take,compare");
+  assert.equal(await trying(() => counter({ take: async () => null }), true), "locked: ");
+  assert.equal(await trying(() => counter({ take: broken }), true), "uncounted: ");
+  assert.equal(await trying(() => (undefined as unknown as { x: Counter }).x, true), "uncounted: ");
+  assert.equal(await trying(() => counter({ giveBack: broken }), true), "right: take,compare");
 }
 
 console.log("unit tests: all passed");
