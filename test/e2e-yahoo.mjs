@@ -86,6 +86,24 @@ export default async function yahoo({ call, parsed, check, control, box }) {
   check("the folder is whole again", (await tool("search_messages", { ...ADV, query: "from:shop-a.example", older_mail: true, limit: 1 })).total_matches === all.filter(shopA).length);
   bad(await call("run_clean_up", { plan_id: p.plan_id, messages: p.messages }), "and the plan does not start over by itself");
 
+  // A server that fails now and then
+  const some = { ...ADV, query: "from:shop-c.example older_than:1y after:2025-02-01 -subject:receipt" };
+  const count = async () => (await tool("search_messages", { ...some, limit: 1 })).total_matches;
+  const had = await count();
+  p = await tool("plan_clean_up", some);
+  const again = { plan_id: p.plan_id, messages: p.messages };
+  await control("XBUSY 2 9");
+  run = await tool("run_clean_up", again);
+  check("a busy server pauses a clean-up", !!run.paused && run.moved > 0 && run.remaining === p.messages - run.moved, JSON.stringify([p.messages, run]));
+  await control("XBUSY 1 1");
+  const more = await tool("run_clean_up", again);
+  check("and it goes on where it stopped, past a single failure", !more.paused && more.moved === p.messages - run.moved && more.remaining === 0 && !more.no_longer_there, JSON.stringify(more));
+  await control("XBUSY 1 9");
+  u = await tool("undo_clean_up", { plan_id: p.plan_id });
+  await control("XBUSY 0 0");
+  const rest = await tool("undo_clean_up", { plan_id: p.plan_id, from_step: u.next });
+  check("undo too, with nothing lost or counted twice", !!u.paused && u.put_back + rest.put_back === p.messages && !rest.no_longer_there && !rest.remaining && (await count()) === had, JSON.stringify([had, p.messages, u, rest]));
+
   p = await tool("plan_clean_up", { ...ADV, query: "from:shop-b", to: "archive" });
   await control("XVALIDITY");
   const n = (await box("Archive")).length;

@@ -154,6 +154,9 @@ export interface CleanUpPlan {
   /** How many were moved so far, and whether a call broke off in between. */
   moved: number;
   broke_off?: true;
+  /** The batch in hand, when a call stopped inside it: records written, and uids moved. */
+  part?: number;
+  part_moved?: number[];
 }
 
 /** Enough to tell whether two servers number a folder alike. */
@@ -212,6 +215,8 @@ const ALL_MAILBOXES = "*";
 const MAX_HEADS = 500;
 /** Uids sent in one command when changing or listing mail in bulk. */
 export const BATCH = 400;
+/** Messages in one MOVE. Yahoo moved 200 of 400 and then failed, so ask for less. */
+const MOVE_STEP = 100;
 /** Where a server that cuts long search results may do so. */
 const SHORT_RESULT = 500;
 const MAX_PLAN = 10_000;
@@ -853,23 +858,35 @@ export class MailSession {
     if (this.validity !== plan.validity) throw new ImapError("The folder has been rebuilt since this plan was made, so nothing was moved. Make the plan again.");
     if (!(await this.capable("MOVE"))) throw new ImapError("This server cannot move messages in one step, so nothing was moved.");
     let [moved, gone, kept, canUndo] = [0, 0, 0, 0];
+    let paused = false;
     while (plan.done < plan.items.length && Date.now() < deadline) {
-      const batch = new Map(plan.items.slice(plan.done, plan.done + BATCH));
-      const now = await this.sizes([...batch.keys()]);
+      const whole = plan.items.slice(plan.done, plan.done + BATCH);
+      const before = new Set(plan.part_moved);
+      const batch = new Map(whole.filter(([uid]) => !before.has(uid)));
+      const now = batch.size ? await this.sizes([...batch.keys()]) : new Map<number, { size: number; flags: ImapValue | undefined }>();
       const go = [...now].filter(([uid, m]) => m.size === batch.get(uid) && (plan.include.includes("starred") || !hasFlag(m.flags, "\\Flagged")) && (plan.include.includes("replied") || !hasFlag(m.flags, "\\Answered"))).map(([uid]) => uid);
-      gone += batch.size - now.size;
-      kept += now.size - go.length;
-      let part = 0;
-      const rest = await this.moveAll(go, plan.to, async (there) => {
+      const { left, todo } = await this.moveAll(go, plan.to, deadline, async (uids, there) => {
         // Written down after each step, so that a lost connection loses as little as possible.
+        moved += uids.length;
+        plan.moved += uids.length;
+        plan.part_moved = [...(plan.part_moved ?? []), ...uids];
         const back = [...there].flatMap(([uid, now]): [number, number][] => (batch.has(uid) ? [[now, batch.get(uid)!]] : []));
         canUndo += back.length;
-        if (back.length) await record(plan.done, part++, back);
+        if (!back.length) return;
+        // Counted first: a number used twice would lose the earlier record.
+        const part = plan.part ?? 0;
+        plan.part = part + 1;
+        await record(plan.done, part, back);
       });
-      moved += go.length - rest.length;
-      plan.moved += go.length - rest.length;
-      kept += rest.length;
-      plan.done += batch.size;
+      if (todo.length) {
+        paused = Date.now() < deadline;
+        break;
+      }
+      gone += batch.size - now.size;
+      kept += now.size - go.length + left.length;
+      plan.done += whole.length;
+      delete plan.part;
+      delete plan.part_moved;
     }
     return {
       from: plan.mailbox,
@@ -878,30 +895,58 @@ export class MailSession {
       ...(kept ? { left_in_place: kept } : {}),
       ...(gone ? { no_longer_there: gone } : {}),
       ...(gone && plan.broke_off ? { note: `An earlier call of this plan broke off, so some of those no longer there may be in ${plan.to}, where undo_clean_up may not find them.` } : {}),
-      remaining: plan.items.length - Math.min(plan.done, plan.items.length),
+      remaining: plan.items.length - Math.min(plan.done, plan.items.length) - (plan.part_moved?.length ?? 0),
+      ...(paused ? { paused: `${provider.title} would not move more just now. Wait a few minutes, then call again.` } : {}),
       ...(canUndo < moved ? { cannot_be_undone_from_here: moved - canUndo } : {}),
     };
   }
 
-  /** Moves messages out of the open folder and returns those the server left there. */
-  private async moveAll(uids: number[], to: string, tell: (there: Map<number, number>) => Promise<void> = async () => {}): Promise<number[]> {
-    // A server may move only part of a long list, so go on for as long as that gets anywhere.
-    for (let rest = uids; ; ) {
-      if (!rest.length) return rest;
-      const { untagged, ok } = await this.client.run([`UID MOVE ${rest.join(",")} `, astring(encodeMailbox(to))], "UID MOVE");
-      await tell(copyUids([ok, ...untagged.map((u) => u.text)]));
-      const still = [...(await this.present(rest)).keys()];
-      if (still.length === rest.length) return still;
-      rest = still;
+  /**
+   * Moves messages out of the open folder, a few at a time. `left` are those the server would not
+   * move, `todo` those it was not asked about because the time was up or it stopped answering well.
+   */
+  private async moveAll(uids: number[], to: string, until: number, tell: (moved: number[], there: Map<number, number>) => Promise<void> = async () => {}) {
+    const dest = astring(encodeMailbox(to));
+    const left: number[] = [];
+    let todo = uids;
+    for (let failed = 0; todo.length && Date.now() < until; ) {
+      const step = todo.slice(0, MOVE_STEP);
+      let there = new Map<number, number>();
+      let no = false;
+      try {
+        const { untagged, ok } = await this.client.run([`UID MOVE ${step.join(",")} `, dest], "UID MOVE");
+        there = copyUids([ok, ...untagged.map((u) => u.text)]);
+      } catch (err) {
+        // A server that is busy says NO and stays on the line; anything else is a lost connection.
+        if (!(err instanceof ImapError) || !err.message.startsWith("NO ")) throw err;
+        no = true;
+      }
+      // Whatever it answered, go by what is still in the folder.
+      const still = await this.present(step);
+      const moved = step.filter((uid) => !still.has(uid));
+      if (moved.length) await tell(moved, there);
+      if (no) {
+        todo = todo.filter((uid) => !step.includes(uid) || still.has(uid));
+        if (++failed > 2) break;
+        await new Promise((r) => setTimeout(r, failed * 2000));
+      } else {
+        failed = 0;
+        // Moved in part: ask again for the rest. Not at all: those stay.
+        if (!moved.length) left.push(...step);
+        todo = todo.filter((uid) => !step.includes(uid) || (moved.length > 0 && still.has(uid)));
+      }
     }
+    return { left, todo };
   }
 
   /** Moves messages of an earlier clean-up back, if each is still the same one. */
-  async putBack(from: string, to: string, items: [number, number][]) {
+  async putBack(from: string, to: string, items: [number, number][], until: number) {
     await this.open(from, "SELECT");
     const now = await this.sizes(items.map(([uid]) => uid));
     const go = items.filter(([uid, size]) => now.get(uid)?.size === size).map(([uid]) => uid);
-    return go.length - (await this.moveAll(go, to)).length;
+    const { left, todo } = await this.moveAll(go, to, until);
+    const later = new Set(todo);
+    return { put_back: go.length - left.length - todo.length, todo: items.filter(([uid]) => later.has(uid)) };
   }
 
   /** The newest message this server shows in a folder, to recognise the folder by on another server. */

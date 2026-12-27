@@ -705,7 +705,7 @@ function registerCleanUp(server: McpServer, env: Env, base: (deep?: boolean) => 
     "run_clean_up",
     {
       title: "Run a clean-up",
-      description: `Moves the messages of a plan, and only those. Do this once the owner has agreed to the plan. A message starred or answered since the plan was made stays. When remaining is not 0, call again with the same arguments to go on. In Trash, ${TITLE} keeps mail for 7 days and then deletes it for good; until then undo_clean_up puts it back.`,
+      description: `Moves the messages of a plan, and only those. Do this once the owner has agreed to the plan. A message starred or answered since the plan was made stays. When remaining is not 0, call again with the same arguments to go on. Run one plan at a time. In Trash, ${TITLE} keeps mail for 7 days and then deletes it for good; until then undo_clean_up puts it back.`,
       inputSchema: z.object({
         plan_id: PLAN,
         messages: z.number().int().positive().describe("How many messages the plan holds, as it said. The owner sees this when asked to approve."),
@@ -730,6 +730,7 @@ function registerCleanUp(server: McpServer, env: Env, base: (deep?: boolean) => 
         } finally {
           // Also after a lost connection, so that the next call goes on from there.
           await store(planKey(plan_id), plan);
+          await env.OAUTH_KV.delete(`${planKey(plan_id)}:busy`);
         }
       } catch (err) {
         return failure(err);
@@ -750,25 +751,34 @@ function registerCleanUp(server: McpServer, env: Env, base: (deep?: boolean) => 
         const plan = await loadPlan(env, plan_id);
         const until = Date.now() + WORK_MS;
         let [put_back, not_there, at] = [0, 0, from_step - (from_step % BATCH)];
+        let stopped = false;
+        // A plan taken back must not go on by itself, even if this breaks off.
+        await store(planKey(plan_id), { ...plan, done: plan.items.length });
         await withMail(
           cfg(plan.deep),
           async (s) => {
-            for (; at < plan.items.length && Date.now() < until; at += BATCH) {
+            steps: for (; at < plan.items.length && Date.now() < until; at += BATCH) {
               for (let part = 0; ; part++) {
-                const moved = await env.OAUTH_KV.get<[number, number][]>(`${planKey(plan_id)}:${at}:${part}`, "json");
+                const key = `${planKey(plan_id)}:${at}:${part}`;
+                const moved = await env.OAUTH_KV.get<[number, number][]>(key, "json");
                 if (!moved) break;
-                const n = await s.putBack(plan.to, plan.mailbox, moved);
-                put_back += n;
-                not_there += moved.length - n;
+                if (!moved.length) continue;
+                const back = await s.putBack(plan.to, plan.mailbox, moved, until);
+                put_back += back.put_back;
+                not_there += moved.length - back.put_back - back.todo.length;
+                // What is dealt with is struck off, so that going on does not count it again.
+                await store(key, back.todo);
+                if (back.todo.length) {
+                  stopped = Date.now() < until;
+                  break steps;
+                }
               }
             }
           },
           "write",
         );
-        // A plan taken back must not go on by itself.
-        await store(planKey(plan_id), { ...plan, done: plan.items.length });
         const remaining = Math.max(0, plan.items.length - at);
-        return json({ from: plan.to, to: plan.mailbox, put_back, ...(not_there ? { no_longer_there: not_there } : {}), remaining, ...(!remaining && !from_step && put_back + not_there < plan.moved ? { not_on_record: plan.moved - put_back - not_there, note: `These were moved too, but not noted down. Look for them in ${plan.to}.` } : {}), ...(plan.broke_off ? { broke_off: `A call of this plan broke off, so a few messages may be in ${plan.to} without being on record.` } : {}), ...(remaining ? { next: at } : {}) });
+        return json({ from: plan.to, to: plan.mailbox, put_back, ...(not_there ? { no_longer_there: not_there } : {}), remaining, ...(!remaining && !from_step && put_back + not_there < plan.moved ? { not_on_record: plan.moved - put_back - not_there, note: `These were moved too, but not noted down. Look for them in ${plan.to}.` } : {}), ...(plan.broke_off ? { broke_off: `A call of this plan broke off, so a few messages may be in ${plan.to} without being on record.` } : {}), ...(remaining ? { next: at } : {}), ...(stopped ? { paused: `${TITLE} would not move more just now. Wait a few minutes, then call again with next as from_step.` } : {}) });
       } catch (err) {
         return failure(err);
       }

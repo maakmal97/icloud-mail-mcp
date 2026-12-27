@@ -18,7 +18,9 @@ const SMTP_LOG = process.env.FAKE_SMTP_LOG || "/tmp/fake-smtp.json";
 /** What a folder shows through this connection: Yahoo hides all but the newest from its usual server. */
 const FOLDER_LIMIT = 10_000;
 const PER_COMMAND = 1000;
-const PER_MOVE = 300;
+const PER_MOVE = 60;
+/** XBUSY a b: after a more moves, b moves fail. */
+let busy = [0, 0];
 const YAHOO_NAMES = { INBOX: "Inbox", "Deleted Messages": "Trash", "Sent Messages": "Sent", Drafts: "Draft", Junk: "Bulk" };
 const YAHOO_USE = { Trash: "\\Trash", Sent: "\\Sent", Draft: "\\Drafts", Bulk: "\\Junk", Archive: "\\Archive" };
 
@@ -276,6 +278,7 @@ const listener = (deep) => (sock) => {
     // Two commands for the tests themselves.
     if (verb === "XRESET") { mail = withInbox(); caps = CAPS; return ok(); }
     if (verb === "XVALIDITY") { validity++; return ok(); }
+    if (verb === "XBUSY") { busy = [Number(more[0]), Number(more[1])]; return ok(); }
     if (verb === "XSTAR") { mail[str(more[0])].find((m) => m.uid === Number(more[1])).flags += " \\Flagged"; return ok(); }
     if (verb === "XCAPS") { caps = more.join(" "); return ok(); }
 
@@ -341,6 +344,8 @@ const listener = (deep) => (sock) => {
         return ok();
       case "UID COPY": return ok(`${copyTo(picked(), boxOf(more[1]))} copied`);
       case "UID MOVE": {
+        if (busy[0]) busy[0]--;
+        else if (busy[1]) { busy[1]--; return no("[SERVERBUG] UID MOVE Server error - Please try again later"); }
         const msgs = picked(PER_MOVE);
         if (!msgs.length) return ok();
         say(`OK ${copyTo(msgs, boxOf(more[1]))} moved`);
