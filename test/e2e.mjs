@@ -86,6 +86,7 @@ const post = (pass, decision = "approve") =>
     body: new URLSearchParams({ handle, passphrase: pass, decision }),
   });
 
+const firstWrongTry = Date.now();
 r = await post("wrong passphrase");
 check("wrong passphrase is refused", r.status === 401);
 r = await post(PASSPHRASE);
@@ -376,24 +377,47 @@ if (YAHOO) await (await import("./e2e-yahoo.mjs")).default({ call, parsed, check
 r = await fetch(`${BASE}/mcp`, { method: "POST", headers: { authorization: "Bearer nope", "content-type": "application/json" }, body: "{}" });
 check("bad token refused", r.status === 401);
 
-// 6b. The passphrase lock. Last of the sign-ins, since it shuts the page for the rest of the clock hour.
+// 6b. The passphrase lock. Last of the sign-ins, since it shuts the page for the rest of the day.
 {
-  const page = await fetch(authUrl(client.client_id, REDIRECT), { redirect: "manual" });
-  const jar = (page.headers.getSetCookie?.() || []).map((c) => c.split(";")[0]).join("; ");
-  const fresh = /name="handle" value="([^"]+)"/.exec(await page.text())?.[1];
-  const tryWith = (pass) =>
-    fetch(`${BASE}/authorize`, {
-      method: "POST",
-      redirect: "manual",
-      headers: { "content-type": "application/x-www-form-urlencoded", cookie: jar, origin: BASE },
-      body: new URLSearchParams({ handle: fresh, passphrase: pass, decision: "approve" }),
-    });
-  // One wrong try was made at the start, so four more are judged and the next is not.
-  const seen = [];
-  while (seen.length < 7 && seen.at(-1) !== 429) seen.push((await tryWith("wrong passphrase")).status);
-  check("five wrong passphrases in an hour are judged and no more", seen.join() === "401,401,401,401,429", seen.join());
-  const locked = await tryWith(PASSPHRASE);
+  const HOUR = 3_600_000;
+  const DAY = 24 * HOUR;
+  // Tries are counted by the clock hour and the UTC day, so don't start just before one ends.
+  const left = HOUR - (Date.now() % HOUR);
+  if (left < 30_000) await new Promise((r) => setTimeout(r, left + 1000));
+  // The one wrong try at the start counts towards today, unless midnight has passed since.
+  const earlier = Math.floor(firstWrongTry / DAY) === Math.floor(Date.now() / DAY) ? 1 : 0;
+
+  /** A sign-in page of its own, and tries on it from the address given. */
+  const signIn = async () => {
+    const page = await fetch(authUrl(client.client_id, REDIRECT), { redirect: "manual" });
+    const jar = (page.headers.getSetCookie?.() || []).map((c) => c.split(";")[0]).join("; ");
+    const fresh = /name="handle" value="([^"]+)"/.exec(await page.text())?.[1];
+    return (pass, ip) =>
+      fetch(`${BASE}/authorize`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie: jar, origin: BASE, "cf-connecting-ip": ip },
+        body: new URLSearchParams({ handle: fresh, passphrase: pass, decision: "approve" }),
+      });
+  };
+  const tryWith = await signIn();
+  /** How many were compared (401) and how many refused unread (429). */
+  const tally = (answers) => ({ compared: answers.filter((a) => a.status === 401).length, refused: answers.filter((a) => a.status === 429).length });
+
+  // One after another, with right ones between: those give their try back, or the count would be up sooner.
+  const seen = [(await tryWith("wrong passphrase", "192.0.2.1")).status];
+  for (let i = 0; i < 2; i++) seen.push((await (await signIn())(PASSPHRASE, "192.0.2.1")).status);
+  while (seen.length < 9 && seen.at(-1) !== 429) seen.push((await tryWith("wrong passphrase", "192.0.2.1")).status);
+  check("five wrong passphrases in an hour are judged and no more, and right ones don't count", seen.join() === "401,200,200,401,401,401,401,429", seen.join());
+  const locked = await tryWith(PASSPHRASE, "192.0.2.1");
   check("once locked, the right passphrase is refused as well", locked.status === 429 && /Too many tries/.test(await locked.text()), String(locked.status));
+
+  // All at once, as a program would.
+  const burst = tally(await Promise.all(Array.from({ length: 40 }, () => tryWith("wrong passphrase", "192.0.2.2"))));
+  check("of forty wrong passphrases at once, five are judged and no more", burst.compared === 5 && burst.refused === 35, JSON.stringify(burst));
+  const spread = tally(await Promise.all(Array.from({ length: 40 }, (_, i) => tryWith("wrong passphrase", `198.51.100.${i}`))));
+  check("from forty addresses at once, no more than twenty in the day", spread.compared === 10 - earlier && spread.refused === 30 + earlier, JSON.stringify(spread));
+  check("and then the page is shut to every address", (await tryWith(PASSPHRASE, "203.0.113.1")).status === 429);
 }
 
 // 7. What reached the mail server

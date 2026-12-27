@@ -10,6 +10,10 @@
   "kv_namespaces": [
     { "binding": "OAUTH_KV", "id": "0194fcb3acd44a778541b1de9a2d5721" }
   ],
+  // Counts the tries at the passphrase. The class can't be dropped from the code while it is listed here,
+  // and a deploy can't be rolled back past a change to "migrations": see "Undoing a deploy" in the README.
+  "durable_objects": { "bindings": [{ "name": "SIGN_IN_TRIES", "class_name": "SignInTries" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SignInTries"] }],
   "vars": {
     // The Worker's own address, with no trailing slash.
     "PUBLIC_URL": "https://a29sr9v0t1g5.qyts8mh72kyg.workers.dev",

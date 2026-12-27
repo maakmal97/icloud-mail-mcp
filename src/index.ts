@@ -9,7 +9,7 @@
 // Reading is always allowed. Organising mail and writing drafts (mail:organize) and sending
 // (mail:send) are separate choices on the consent page; without them the tools don't exist.
 import { connect } from "cloudflare:sockets";
-import { env as moduleEnv } from "cloudflare:workers";
+import { DurableObject, env as moduleEnv } from "cloudflare:workers";
 import OAuthProvider, {
   AuthorizationError,
   CimdFetchError,
@@ -28,9 +28,11 @@ import { BATCH, type CleanUpPlan, type MailConfig, type MailSession, withMail } 
 import { type SendConfig, saveDraft, sendDraft, sendNew } from "./outgoing";
 import { provider, useProvider, wantsTls } from "./provider";
 import { pageOf } from "./text";
+import { type Taken, type Tries, giveBack, judge, take } from "./tries";
 
 export interface Env {
   OAUTH_KV: KVNamespace;
+  SIGN_IN_TRIES: DurableObjectNamespace<SignInTries>;
   OAUTH_PROVIDER: OAuthHelpers;
   PUBLIC_URL: string;
   ALLOWED_REDIRECT_HOSTS: string;
@@ -57,7 +59,7 @@ export interface Env {
 const SCOPE = "mail:read";
 const ORGANIZE = "mail:organize";
 const SEND = "mail:send";
-const VERSION = "2.1.1";
+const VERSION = "2.1.2";
 useProvider((moduleEnv as unknown as Env).PROVIDER);
 const { id: ID, title: TITLE } = provider;
 const { HOME, ICON_32, ICON_96 } = ICONS_FOR[ID];
@@ -910,27 +912,23 @@ async function passphraseMatches(given: string, expected: string): Promise<boole
   return (crypto.subtle as unknown as { timingSafeEqual(a: ArrayBuffer, b: ArrayBuffer): boolean }).timingSafeEqual(a, b);
 }
 
-// Failed-passphrase limits: 5 per IP per hour, 20 in total per day.
-async function rateLimited(env: Env, ip: string): Promise<boolean> {
-  const hour = Math.floor(Date.now() / 3_600_000);
-  const day = Math.floor(Date.now() / 86_400_000);
-  const [perIp, total] = await Promise.all([
-    env.OAUTH_KV.get(`app:fail:ip:${ip}:${hour}`),
-    env.OAUTH_KV.get(`app:fail:all:${day}`),
-  ]);
-  return Number(perIp ?? 0) >= 5 || Number(total ?? 0) >= 20;
-}
+/**
+ * Counts the tries at the passphrase; the rules are in tries.ts. One object holds both counts for this
+ * Worker. Nothing here waits between reading and writing, so no two tries see the same count, and the
+ * answer leaves only once the count is saved.
+ */
+export class SignInTries extends DurableObject<Env> {
+  take(address: string): Taken | null {
+    const next = take(this.ctx.storage.kv.get<Tries>("tries"), address, Date.now());
+    if (!next) return null;
+    this.ctx.storage.kv.put("tries", next);
+    return { hour: next.hour, day: next.day };
+  }
 
-async function recordFailure(env: Env, ip: string): Promise<void> {
-  const hour = Math.floor(Date.now() / 3_600_000);
-  const day = Math.floor(Date.now() / 86_400_000);
-  const ipKey = `app:fail:ip:${ip}:${hour}`;
-  const allKey = `app:fail:all:${day}`;
-  const [perIp, total] = await Promise.all([env.OAUTH_KV.get(ipKey), env.OAUTH_KV.get(allKey)]);
-  await Promise.all([
-    env.OAUTH_KV.put(ipKey, String(Number(perIp ?? 0) + 1), { expirationTtl: 7200 }),
-    env.OAUTH_KV.put(allKey, String(Number(total ?? 0) + 1), { expirationTtl: 172_800 }),
-  ]);
+  giveBack(address: string, taken: Taken): void {
+    const tries = this.ctx.storage.kv.get<Tries>("tries");
+    if (tries) this.ctx.storage.kv.put("tries", giveBack(tries, address, taken));
+  }
 }
 
 async function authorize(request: Request, env: Env): Promise<Response> {
@@ -959,11 +957,18 @@ async function authorize(request: Request, env: Env): Promise<Response> {
       }
       const choices: Choices = { organise: form.get("organise") === "yes", send: form.get("send") === "yes" };
       const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-      if (await rateLimited(env, ip)) {
+      const verdict = await judge(
+        () => env.SIGN_IN_TRIES.getByName("all"),
+        ip,
+        () => passphraseMatches(String(form.get("passphrase") ?? ""), env.ACCESS_PASSWORD),
+      );
+      if (verdict === "uncounted") {
+        return page("Not available", "<h1>Sign-in is not available just now</h1><p>Try again later. Connections you already have keep working.</p>", 503);
+      }
+      if (verdict === "locked") {
         return page("Too many tries", "<h1>Too many tries</h1><p>Try again later.</p>", 429);
       }
-      if (!(await passphraseMatches(String(form.get("passphrase") ?? ""), env.ACCESS_PASSWORD))) {
-        await recordFailure(env, ip);
+      if (verdict === "wrong") {
         // The handle is not consumed, so the same form can be posted again.
         return page("Wrong passphrase", consentForm(handle, null, choices, "That passphrase is not right."), 401);
       }

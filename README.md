@@ -44,7 +44,8 @@ Mail is written by other people, and a message can try to give Claude orders. Th
 ## How access is protected
 
 - `/mcp` needs an OAuth access token (`mail:read`, plus `mail:organize` and `mail:send` if you ticked them). Claude gets one through the standard MCP sign-in flow.
-- The sign-in page asks for a connector passphrase that only you know (`ACCESS_PASSWORD`). Five wrong tries per IP per hour, or 20 per day in total, lock it until later.
+- The sign-in page asks for a connector passphrase that only you know (`ACCESS_PASSWORD`). Five wrong tries per IP per hour, or 20 per day in total, lock it until later. A try is counted before the passphrase is looked at, by one Durable Object that takes them one at a time, so sending many at once gains nothing. If a try can't be counted, it is refused.
+- Anyone who finds the page can use up the 20 and shut it until midnight UTC. That stops new sign-ins only: connections you already have keep working.
 - Access can only be sent to `claude.ai` or `claude.com` (`ALLOWED_REDIRECT_HOSTS`), so a look-alike app can't collect a token even with a valid sign-in link.
 - Tokens last 1 hour and refresh for as long as the connector is used; 30 days idle ends the grant.
 - Your iCloud address and app-specific password live only as Worker secrets. They are not in the code, the config or any log.
@@ -122,6 +123,10 @@ Settings > Plugins > Add custom connector, URL `https://a29sr9v0t1g5.qyts8mh72ky
 What you ticked stays with the connection. To change it, or after updating from the read-only version (1.x), which stays read-only until you do this: open Claude's connector settings, disconnect iCloud Mail, connect it again, tick the boxes you want, enter the passphrase and press Allow. This works from a phone.
 
 In the same settings you can set each tool to run by itself, ask first, or stay blocked.
+
+## Undoing a deploy
+
+Cloudflare can't roll a Worker back to a version from before its `migrations` last changed, so nothing before 2.1.2 can be brought back with Rollback. To undo a later change, revert it in the code and deploy, and keep the `SignInTries` class, its binding and the `migrations` entry: a deploy without the class is refused while its object exists. Rolling back among versions from 2.1.2 on works as usual.
 
 ## Name and icon
 
