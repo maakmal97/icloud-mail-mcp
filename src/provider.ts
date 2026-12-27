@@ -29,6 +29,8 @@ export interface Provider {
   weakSearch?: true;
   /** Set where the server may put sent mail in Sent by itself, a moment after it was sent. */
   mayFileSent?: true;
+  /** Set where the server names the new numbers of moved messages, but not which message got which. */
+  loosePairs?: true;
   /** Where the username must be the whole address, and spaces in a pasted app password mean nothing. */
   fullAddress?: true;
   /** Turns on the tools for clearing out a full mailbox. */
@@ -67,6 +69,7 @@ export const YAHOO: Provider = {
   folderLimit: 10_000,
   roles: { bulk: "Junk", "bulk mail": "Junk", draft: "Drafts" },
   threadIds: true,
+  loosePairs: true,
   weakSearch: true,
   mayFileSent: true,
   fullAddress: true,

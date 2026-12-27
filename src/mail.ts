@@ -958,14 +958,26 @@ export class MailSession {
     return { left, todo };
   }
 
-  /** Moves messages of an earlier clean-up back, if each is still the same one. */
+  /**
+   * Moves messages of an earlier clean-up back, if they are still the same ones. The record pairs
+   * numbers and sizes as the server named them, and Yahoo names them in the wrong order, so a
+   * message counts as ours when its size is anywhere in the record, each size used once.
+   */
   async putBack(from: string, to: string, items: [number, number][], until: number) {
     await this.open(from, "SELECT");
     const now = await this.sizes(items.map(([uid]) => uid));
-    const go = items.filter(([uid, size]) => now.get(uid)?.size === size).map(([uid]) => uid);
+    const sizes = new Map<number, number>();
+    for (const [, size] of items) sizes.set(size, (sizes.get(size) ?? 0) + 1);
+    const go = items.flatMap(([uid]) => {
+      const size = now.get(uid)?.size;
+      const n = size === undefined ? 0 : (sizes.get(size) ?? 0);
+      if (!n) return [];
+      sizes.set(size!, n - 1);
+      return [uid];
+    });
     const { left, todo } = await this.moveAll(go, to, until);
     const later = new Set(todo);
-    return { put_back: go.length - left.length - todo.length, todo: items.filter(([uid]) => later.has(uid)) };
+    return { put_back: go.length - left.length - todo.length, todo: go.filter((uid) => later.has(uid)).map((uid): [number, number] => [uid, now.get(uid)!.size]) };
   }
 
   /** The newest message this server shows in a folder, to recognise the folder by on another server. */
@@ -994,6 +1006,38 @@ export class MailSession {
       const m = fetchMap(r);
       const uid = Number(asText(m?.get("UID")));
       if (want.has(uid)) out.set(uid, { size: Number(asText(m?.get("RFC822.SIZE"))) || 0, flags: m?.get("FLAGS") });
+    }
+    return out;
+  }
+
+  /** What tells messages of the open folder apart: size and main headers. */
+  private async looks(uids: number[]): Promise<Map<number, string>> {
+    const out = new Map<number, string>();
+    if (!uids.length) return out;
+    for (const r of await this.client.command([`UID FETCH ${uids.join(",")} ${ROW_ITEMS}`], "UID FETCH")) {
+      const m = fetchMap(r);
+      const uid = Number(asText(m?.get("UID")));
+      const block = m && findBody(m, "BODY[HEADER");
+      if (uids.includes(uid) && block) out.set(uid, `${asText(m.get("RFC822.SIZE"))} ${new TextDecoder("latin1").decode(block)}`);
+    }
+    return out;
+  }
+
+  /** Finds out which new number each moved message got, where the server's own answer mixes them up. */
+  private async pairUp(old: Map<number, string>, fresh: number[], to: string): Promise<Map<number, number>> {
+    const out = new Map<number, number>();
+    try {
+      await this.examine(to);
+      const there = await this.looks(fresh);
+      for (const [uid, look] of old) {
+        const hit = [...there].find(([, l]) => l === look);
+        if (!hit) continue;
+        out.set(uid, hit[0]);
+        there.delete(hit[0]);
+      }
+    } catch {
+      // The messages have moved all the same; better no new number than a wrong one.
+      return new Map();
     }
     return out;
   }
@@ -1078,6 +1122,7 @@ export class MailSession {
     const before = await this.present(uids);
     const set = [...before.keys()].join(",");
     let moved = new Map<number, number>();
+    const looks = provider.loosePairs && before.size > 1 ? await this.looks([...before.keys()]) : null;
     if (set) {
       const dest = astring(encodeMailbox(target));
       if (await this.capable("MOVE")) {
@@ -1092,6 +1137,7 @@ export class MailSession {
         throw new ImapError("This server cannot move single messages safely, so nothing was moved.");
       }
     }
+    if (looks) moved = await this.pairUp(looks, [...moved.values()], target);
     return {
       from: mailbox,
       to: target,

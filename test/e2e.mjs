@@ -298,8 +298,10 @@ const box = async (mailbox) => parsed(await call("list_recent", { mailbox, limit
 
 let out = parsed(await call("update_messages", { uids: [102, 999], read: true, flagged: true }));
 check("marking read and flagged, naming what isn't there", out.messages[0].unread === false && out.messages[0].flagged === true && out.not_found.join() === "999", JSON.stringify(out));
+const wasCalled = new Map((await box("INBOX")).map((m) => [m.uid, m.subject]));
 out = parsed(await call("move_messages", { uids: [102, 105], to: "archive" }));
-check("moving returns the new uids", out.to === "Archive" && out.moved.length === 2 && (await box("Archive")).map((m) => m.uid).sort().join() === out.moved.map((m) => m.new_uid).join(), JSON.stringify(out));
+const nowCalled = new Map((await box("Archive")).map((m) => [m.uid, m.subject]));
+check("moving returns the new uid of each message", out.to === "Archive" && out.moved.length === 2 && nowCalled.size === 2 && out.moved.every((m) => wasCalled.get(m.uid) && nowCalled.get(m.new_uid) === wasCalled.get(m.uid)), JSON.stringify(out));
 bad = await call("move_messages", { uids: [101], to: TRASH });
 check("moving to Trash has its own tool", bad.isError === true);
 await control("XCAPS IMAP4rev1 UIDPLUS");

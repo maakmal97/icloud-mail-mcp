@@ -273,7 +273,9 @@ const listener = (deep) => (sock) => {
     const boxOf = (t) => (str(t).toUpperCase() === "INBOX" ? (YAHOO ? "Inbox" : "INBOX") : str(t));
     const picked = (most = Infinity) => { const want = uidSet(more[0]); const all = seen(selected).filter((m) => want(m.uid)); return YAHOO ? all.slice(-most) : all; };
     const copyTo = (msgs, box) => {
-      const pairs = msgs.map((m) => { const n = uidFor(box); mail[box].push({ ...m, uid: n }); return [m.uid, n]; });
+      // Yahoo names the right new numbers, but files the messages in another order than it says.
+      const filed = YAHOO ? [...msgs.slice(1), ...msgs.slice(0, 1)] : msgs;
+      const pairs = filed.map((m, i) => { const n = uidFor(box); mail[box].push({ ...m, uid: n }); return [msgs[i].uid, n]; });
       return `[COPYUID 1 ${pairs.map((p) => p[0]).join(",")} ${pairs.length > 1 ? `${pairs[0][1]}:${pairs.at(-1)[1]}` : pairs[0][1]}]`;
     };
 
