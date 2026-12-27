@@ -273,9 +273,9 @@ const listener = (deep) => (sock) => {
     const boxOf = (t) => (str(t).toUpperCase() === "INBOX" ? (YAHOO ? "Inbox" : "INBOX") : str(t));
     const picked = (most = Infinity) => { const want = uidSet(more[0]); const all = seen(selected).filter((m) => want(m.uid)); return YAHOO ? all.slice(-most) : all; };
     const copyTo = (msgs, box) => {
-      // Yahoo names the right new numbers, but files the messages in another order than it says.
+      // Yahoo takes the draft mark off what goes to Trash. It names the right new numbers, but files the messages in another order than it says.
       const filed = YAHOO ? [...msgs.slice(1), ...msgs.slice(0, 1)] : msgs;
-      const pairs = filed.map((m, i) => { const n = uidFor(box); mail[box].push({ ...m, uid: n }); return [msgs[i].uid, n]; });
+      const pairs = filed.map((m, i) => { const n = uidFor(box); mail[box].push({ ...m, uid: n, ...(YAHOO && box === "Trash" ? { flags: m.flags.replace("\\Draft", "").trim() } : {}) }); return [msgs[i].uid, n]; });
       return `[COPYUID 1 ${pairs.map((p) => p[0]).join(",")} ${pairs.length > 1 ? `${pairs[0][1]}:${pairs.at(-1)[1]}` : pairs[0][1]}]`;
     };
 

@@ -31,12 +31,17 @@ export interface Provider {
   mayFileSent?: true;
   /** Set where the server names the new numbers of moved messages, but not which message got which. */
   loosePairs?: true;
+  /** Set where the server takes the draft mark off a message moved to Trash: drafts then carry DRAFT_LABEL. */
+  losesDraftMark?: true;
   /** Where the username must be the whole address, and spaces in a pasted app password mean nothing. */
   fullAddress?: true;
   /** Turns on the tools for clearing out a full mailbox. */
   cleanUp?: true;
   instructions: string;
 }
+
+/** A header of this connector's own, on the drafts it writes and never on what it sends. */
+export const DRAFT_LABEL = "X-Connector-Draft";
 
 export const ICLOUD: Provider = {
   id: "icloud",
@@ -69,6 +74,7 @@ export const YAHOO: Provider = {
   folderLimit: 10_000,
   roles: { bulk: "Junk", "bulk mail": "Junk", draft: "Drafts" },
   threadIds: true,
+  losesDraftMark: true,
   loosePairs: true,
   weakSearch: true,
   mayFileSent: true,

@@ -3,7 +3,7 @@ import PostalMime, { type Email, decodeWords } from "postal-mime";
 import { ImapClient, ImapError, type ImapValue, type Transport, astring, asText, quote } from "./imap";
 import { type AttachmentKind, attachmentText, kindOf } from "./attachments";
 import { type Protection, ROW_FIELDS, type Row, type WayOut, groupSenders, headerFields, isBulkHeader, peopleIn, senderKey, signed, sortOut, summarise, wayOut, words } from "./cleanup";
-import { provider } from "./provider";
+import { DRAFT_LABEL, provider } from "./provider";
 import { type Node, type Parts, fits, hasNot, imapDate, onlyTheServerKnows, parseQuery, render, sinceMoment } from "./query";
 import { htmlToText, pageOf, shortenLinks, structuredData, tidy } from "./text";
 import { type Threadable, baseSubject, groupThreads, idsIn, withoutQuoted } from "./threads";
@@ -58,7 +58,7 @@ interface Head extends Threadable {
   to: string;
   unread: boolean;
   replied: boolean;
-  /** Written as a draft: moved to Trash it keeps this mark, and was never sent from there. */
+  /** Written as a draft: moved to Trash it keeps the server's mark or this connector's label, and was never sent from there. */
   draft: boolean;
   automatic: boolean;
 }
@@ -197,7 +197,7 @@ export interface SearchCriteria {
 }
 
 const HEAD_FIELDS =
-  "BODY.PEEK[HEADER.FIELDS (FROM REPLY-TO TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES LIST-ID LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED CONTENT-TYPE CONTENT-TRANSFER-ENCODING)]";
+  "BODY.PEEK[HEADER.FIELDS (FROM REPLY-TO TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES LIST-ID LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED X-CONNECTOR-DRAFT CONTENT-TYPE CONTENT-TRANSFER-ENCODING)]";
 /** Enough of the body to show how a message starts. */
 const SNIPPET_BYTES = 8000;
 const SNIPPET_CHARS = 200;
@@ -562,7 +562,7 @@ export class MailSession {
           others: [...new Set(people)].filter((a) => a !== own),
           unread: !hasFlag(m.get("FLAGS"), "\\Seen"),
           replied: hasFlag(m.get("FLAGS"), "\\Answered"),
-          draft: hasFlag(m.get("FLAGS"), "\\Draft"),
+          draft: hasFlag(m.get("FLAGS"), "\\Draft") || (mine && email.headers.some((h) => h.key === DRAFT_LABEL.toLowerCase())),
           automatic: isBulk(email) || [...from, ...addresses(email.replyTo ?? [])].some((a) => AUTOMATIC.test(a)),
         });
       }
