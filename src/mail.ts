@@ -58,6 +58,8 @@ interface Head extends Threadable {
   to: string;
   unread: boolean;
   replied: boolean;
+  /** Written as a draft: moved to Trash it keeps this mark, and was never sent from there. */
+  draft: boolean;
   automatic: boolean;
 }
 
@@ -560,6 +562,7 @@ export class MailSession {
           others: [...new Set(people)].filter((a) => a !== own),
           unread: !hasFlag(m.get("FLAGS"), "\\Seen"),
           replied: hasFlag(m.get("FLAGS"), "\\Answered"),
+          draft: hasFlag(m.get("FLAGS"), "\\Draft"),
           automatic: isBulk(email) || [...from, ...addresses(email.replyTo ?? [])].some((a) => AUTOMATIC.test(a)),
         });
       }
@@ -666,8 +669,8 @@ export class MailSession {
         for (const h of await search(box)) if (h.mailbox !== seed.mailbox || h.uid !== seed.uid) found.push(h);
       }
     }
-    const linked = groupThreads(dedupe(found)).find((g) => g.includes(seed)) ?? [seed];
-    const group = byServer.length ? dedupe([...linked, ...byServer]).sort((a, b) => a.time - b.time) : linked;
+    const linked = groupThreads(dedupe(found, seed)).find((g) => g.some((h) => h === seed || (!!h.message_id && h.message_id === seed.message_id))) ?? [seed];
+    const group = byServer.length ? dedupe([...linked, ...byServer], seed).sort((a, b) => a.time - b.time) : linked;
     const messages: ThreadMessage[] = [];
     for (const h of group.slice(-opts.limit)) {
       const loaded = await this.load(h.mailbox, h.uid, MAX_THREAD_BYTES);
@@ -683,7 +686,7 @@ export class MailSession {
         to: h.to,
         cc: addr(email.cc ?? []),
         sent_by_you: h.mine,
-        ...(h.role === "Drafts" ? { is_draft: true as const } : {}),
+        ...(h.role === "Drafts" || (h.draft && h.role === "Trash") ? { is_draft: true as const } : {}),
         unread: h.unread,
         body: text.slice(0, opts.maxChars),
         body_truncated: text.length > opts.maxChars || loaded.truncated,
@@ -1431,10 +1434,14 @@ export function refsOf(email: Email): string[] {
   return [...new Set([...idsIn(email.references), ...idsIn(email.inReplyTo)])];
 }
 
-/** The same message can be in two folders, such as Sent and Inbox: keep the copy that isn't in Trash. */
-function dedupe(list: Head[]): Head[] {
+/**
+ * The same message can be in two folders, such as Sent and Inbox: keep the copy that isn't in Trash.
+ * A draft in Trash was replaced, sent or thrown away: it says nothing, unless it is the one asked for.
+ */
+function dedupe(list: Head[], asked?: Head): Head[] {
   const best = new Map<string, Head>();
   for (const h of list) {
+    if (h.draft && h.role === "Trash" && h !== asked) continue;
     const key = h.message_id ?? `${h.mailbox}\n${h.uid}`;
     const old = best.get(key);
     if (!old || (old.role === "Trash" && h.role !== "Trash")) best.set(key, h);
