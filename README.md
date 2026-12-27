@@ -1,6 +1,6 @@
 # iCloud Mail and Yahoo Mail connectors
 
-Two private connectors from one code base, each its own Cloudflare Worker with its own sign-in page, passphrase and secrets: `icloud-mail-mcp` (`wrangler.jsonc`) and `yahoo-mail-mcp` (`wrangler.yahoo.jsonc`). `src/provider.ts` holds everything that differs. What follows is true of both; [Yahoo Mail](#yahoo-mail) says what Yahoo adds.
+Two private connectors from one code base, each its own Cloudflare Worker with its own sign-in page, passphrase and secrets: `a29sr9v0t1g5` (`wrangler.jsonc`) and `x2rh6mt0861s` (`wrangler.yahoo.jsonc`). `src/provider.ts` holds everything that differs. What follows is true of both; [Yahoo Mail](#yahoo-mail) says what Yahoo adds.
 
 A small remote MCP server on Cloudflare Workers that lets Claude work with your mail: read and search it, follow conversations, tidy it, write drafts and, only if you allow it, send. It never deletes anything for good.
 
@@ -75,13 +75,13 @@ Every tool above, and five for clearing out an old, full mailbox:
 | `YAHOO_APP_PASSWORD` | secret | an app password: Yahoo's Account Security page > External connections > Create app password. The normal password does not work here |
 | `ACCESS_PASSWORD` | secret | a long passphrase you make up; you type it once when connecting |
 
-Its address is `https://yahoo-mail-mcp.qyts8mh72kyg.workers.dev/mcp`.
+Its address is `https://x2rh6mt0861s.qyts8mh72kyg.workers.dev/mcp`.
 
 ## Settings of the iCloud connector
 
 | Name | Kind | Value |
 |---|---|---|
-| `PUBLIC_URL` | var (in `wrangler.jsonc`) | `https://icloud-mail-mcp.qyts8mh72kyg.workers.dev` |
+| `PUBLIC_URL` | var (in `wrangler.jsonc`) | `https://a29sr9v0t1g5.qyts8mh72kyg.workers.dev` |
 | `ALLOWED_REDIRECT_HOSTS` | var | `claude.ai,claude.com` |
 | `OAUTH_KV` | KV binding | namespace `icloud-mail-mcp-oauth`, already created |
 | `ICLOUD_EMAIL` | secret | your iCloud Mail username: the part before `@icloud.com`; if sign-in fails, the full address |
@@ -95,7 +95,7 @@ The same app-specific password reads (IMAP) and sends (SMTP), so sending needs n
 
 1. Workers & Pages > Create > Import a repository.
 2. Connect GitHub if asked, and give Cloudflare access to `icloud-mail-mcp`.
-3. Project name `icloud-mail-mcp` (it must match `wrangler.jsonc`), deploy command `npx wrangler deploy`, then Deploy.
+3. Project name `a29sr9v0t1g5` (it must match `wrangler.jsonc`), deploy command `npx wrangler deploy`, then Deploy.
 4. Add the three secrets below under Settings > Variables and Secrets.
 
 ## Deploy with Wrangler (from your own computer)
@@ -109,11 +109,11 @@ npx wrangler secret put ICLOUD_APP_PASSWORD
 npx wrangler secret put ACCESS_PASSWORD
 ```
 
-Or, after the Worker exists, set the three secrets in the dashboard: Workers & Pages > icloud-mail-mcp > Settings > Variables and Secrets > Add, type Secret.
+Or, after the Worker exists, set the three secrets in the dashboard: Workers & Pages > a29sr9v0t1g5 > Settings > Variables and Secrets > Add, type Secret.
 
 ## Connect it to Claude
 
-Settings > Plugins > Add custom connector, URL `https://icloud-mail-mcp.qyts8mh72kyg.workers.dev/mcp`, OAuth fields left blank. Name it "iCloud Mail": Claude shows the name given here, and the only way to change it later is to remove the connector and add it again. Claude opens the sign-in page: tick what it may do, enter the connector passphrase and press Allow.
+Settings > Plugins > Add custom connector, URL `https://a29sr9v0t1g5.qyts8mh72kyg.workers.dev/mcp`, OAuth fields left blank. Name it "iCloud Mail": Claude shows the name given here, and the only way to change it later is to remove the connector and add it again. Claude opens the sign-in page: tick what it may do, enter the connector passphrase and press Allow.
 
 ## Change what it may do
 
