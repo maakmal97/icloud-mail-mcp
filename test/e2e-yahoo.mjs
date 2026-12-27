@@ -68,6 +68,7 @@ export default async function yahoo({ call, parsed, check, control, box }) {
   await control("XSTAR Adverts 11433");
   let run = await tool("run_clean_up", { plan_id: small.plan_id, messages: small.messages });
   check("a message starred since the plan stays", run.left_in_place === 1 && run.moved === small.messages - 1 && run.remaining === 0, JSON.stringify([small.messages, run]));
+  check("and the owner is told why", /^1 starred or answered/.test(run.left_why ?? ""), run.left_why);
   const left = await tool("search_messages", { ...ADV, query: "from:shop-c.example older_than:1y after:2025-06-01 -subject:receipt is:unread", limit: 200 });
   check("and so does one left out by hand", left.messages.some((m) => m.uid === 11_430), JSON.stringify(left.messages.map((m) => m.uid)));
 

@@ -220,6 +220,10 @@ const MOVE_STEP = 100;
 /** Where a server that cuts long search results may do so. */
 const SHORT_RESULT = 500;
 const MAX_PLAN = 10_000;
+/**
+ * What is read of each message for a clean-up. Sizes that are compared are always asked for like
+ * this: for old mail Yahoo gives another size when asked for the size alone.
+ */
 const ROW_ITEMS = `(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (${ROW_FIELDS})])`;
 const THREAD_LOOKBACK = 21 * 86_400_000;
 /** Most bytes read of each message in a conversation; read_message gives the whole of one. */
@@ -857,14 +861,21 @@ export class MailSession {
     await this.open(plan.mailbox, "SELECT");
     if (this.validity !== plan.validity) throw new ImapError("The folder has been rebuilt since this plan was made, so nothing was moved. Make the plan again.");
     if (!(await this.capable("MOVE"))) throw new ImapError("This server cannot move messages in one step, so nothing was moved.");
-    let [moved, gone, kept, canUndo] = [0, 0, 0, 0];
+    let [moved, gone, canUndo] = [0, 0, 0];
+    const stay = { marked: 0, changed: 0, refused: 0 };
     let paused = false;
     while (plan.done < plan.items.length && Date.now() < deadline) {
       const whole = plan.items.slice(plan.done, plan.done + BATCH);
       const before = new Set(plan.part_moved);
       const batch = new Map(whole.filter(([uid]) => !before.has(uid)));
       const now = batch.size ? await this.sizes([...batch.keys()]) : new Map<number, { size: number; flags: ImapValue | undefined }>();
-      const go = [...now].filter(([uid, m]) => m.size === batch.get(uid) && (plan.include.includes("starred") || !hasFlag(m.flags, "\\Flagged")) && (plan.include.includes("replied") || !hasFlag(m.flags, "\\Answered"))).map(([uid]) => uid);
+      const go: number[] = [];
+      const held = { marked: 0, changed: 0 };
+      for (const [uid, m] of now) {
+        if ((!plan.include.includes("starred") && hasFlag(m.flags, "\\Flagged")) || (!plan.include.includes("replied") && hasFlag(m.flags, "\\Answered"))) held.marked++;
+        else if (m.size !== batch.get(uid)) held.changed++;
+        else go.push(uid);
+      }
       const { left, todo } = await this.moveAll(go, plan.to, deadline, async (uids, there) => {
         // Written down after each step, so that a lost connection loses as little as possible.
         moved += uids.length;
@@ -883,16 +894,24 @@ export class MailSession {
         break;
       }
       gone += batch.size - now.size;
-      kept += now.size - go.length + left.length;
+      stay.marked += held.marked;
+      stay.changed += held.changed;
+      stay.refused += left.length;
       plan.done += whole.length;
       delete plan.part;
       delete plan.part_moved;
     }
+    const kept = stay.marked + stay.changed + stay.refused;
+    const why = [
+      ...(stay.marked ? [`${stay.marked} starred or answered since the plan`] : []),
+      ...(stay.changed ? [`${stay.changed} no longer the size they had in the plan`] : []),
+      ...(stay.refused ? [`${stay.refused} that ${provider.title} did not move`] : []),
+    ];
     return {
       from: plan.mailbox,
       to: plan.to,
       moved,
-      ...(kept ? { left_in_place: kept } : {}),
+      ...(kept ? { left_in_place: kept, left_why: why.join(", ") } : {}),
       ...(gone ? { no_longer_there: gone } : {}),
       ...(gone && plan.broke_off ? { note: `An earlier call of this plan broke off, so some of those no longer there may be in ${plan.to}, where undo_clean_up may not find them.` } : {}),
       remaining: plan.items.length - Math.min(plan.done, plan.items.length) - (plan.part_moved?.length ?? 0),
@@ -954,7 +973,7 @@ export class MailSession {
     const mailbox = await this.resolve(name);
     const exists = await this.examine(mailbox);
     if (!exists) return null;
-    const rows = await this.client.command([`FETCH ${exists} (UID RFC822.SIZE)`], "FETCH");
+    const rows = await this.client.command([`FETCH ${exists} ${ROW_ITEMS}`], "FETCH");
     const m = rows.map(fetchMap).find(Boolean);
     const [uid, size] = [Number(asText(m?.get("UID"))), Number(asText(m?.get("RFC822.SIZE")))];
     return uid && size && this.validity ? { mailbox, validity: this.validity, uid, size } : null;
@@ -967,7 +986,8 @@ export class MailSession {
   }
 
   private async sizes(uids: number[]): Promise<Map<number, { size: number; flags: ImapValue | undefined }>> {
-    const rows = await this.client.command([`UID FETCH ${uids.join(",")} (UID FLAGS RFC822.SIZE)`], "UID FETCH");
+    if (!uids.length) return new Map();
+    const rows = await this.client.command([`UID FETCH ${uids.join(",")} ${ROW_ITEMS}`], "UID FETCH");
     const want = new Set(uids);
     const out = new Map<number, { size: number; flags: ImapValue | undefined }>();
     for (const r of rows) {

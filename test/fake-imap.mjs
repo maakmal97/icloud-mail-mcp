@@ -235,7 +235,9 @@ function fetchItems(msg, seq, spec) {
   const lit = (name, v) => parts.push(`${name} {${Buffer.byteLength(v)}}\r\n${v}`);
   if (spec.includes("FLAGS")) parts.push(`FLAGS (${msg.flags})`);
   if (spec.includes("INTERNALDATE")) parts.push(`INTERNALDATE "${msg.date}"`);
-  if (spec.includes("RFC822.SIZE")) parts.push(`RFC822.SIZE ${Buffer.byteLength(msg.raw)}`);
+  // As Yahoo does for old mail: asked for the size alone, it gives another one than beside the headers.
+  const off = msg.uid <= 6000 && !spec.includes("BODY") ? 917 : 0;
+  if (spec.includes("RFC822.SIZE")) parts.push(`RFC822.SIZE ${Buffer.byteLength(msg.raw) + off}`);
   if (spec.includes("BODYSTRUCTURE")) parts.push(`BODYSTRUCTURE ${structure(msg.raw)}`);
   const hf = /BODY\.PEEK\[HEADER\.FIELDS \(([^)]*)\)\]/.exec(spec);
   if (hf) {
