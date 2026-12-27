@@ -355,7 +355,7 @@ check("a draft that says something else is not sent", bad.isError && /mei@client
 let sentNow = parsed(await call("send_draft", { uid: out.uid, to: ["mei@client.example"], subject: "Re: Site visit" }));
 let last = outbox().at(-1);
 check("a draft is sent over TLS, signed in, to its recipients", sentNow.sent && last.encrypted && last.authed && last.from === "test@example.com" && last.to.join() === "mei@client.example", JSON.stringify([sentNow, last && { ...last, raw: undefined }]));
-check("what is sent carries no draft label", !/^X-Connector-Draft:/im.test(last.raw), /^X-Connector-Draft:.*/im.exec(last.raw)?.[0]);
+check("what is sent carries no draft label", /^Message-ID: <[0-9a-f-]{36}@example\.com>\r$/m.test(last.raw), /^Message-ID:.*/m.exec(last.raw)?.[0]);
 check("the sent reply is threaded", /^In-Reply-To: <visit-3@client\.example>/m.test(last.raw) && last.raw.includes("<visit-1@client.example>") && last.raw.includes("> Would Thursday suit?"), last.raw.slice(0, 700));
 check("then the draft is gone, Sent has it and the original is marked replied", (await box("Drafts")).length === 0 && (await box("sent")).some((m) => m.uid === sentNow.sent_copy.uid) && (await box("INBOX")).find((m) => m.uid === 201).replied);
 check("and the conversation no longer waits on the owner", !(await convs({ waiting_on: "you" })).some((c) => c.subject === "Site visit"));

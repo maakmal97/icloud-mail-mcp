@@ -31,7 +31,7 @@ export interface Provider {
   mayFileSent?: true;
   /** Set where the server names the new numbers of moved messages, but not which message got which. */
   loosePairs?: true;
-  /** Set where the server takes the draft mark off a message moved to Trash: drafts then carry DRAFT_LABEL. */
+  /** Set where the server takes the draft mark off a message moved to Trash: drafts then carry DRAFT_ID. */
   losesDraftMark?: true;
   /** Where the username must be the whole address, and spaces in a pasted app password mean nothing. */
   fullAddress?: true;
@@ -40,8 +40,8 @@ export interface Provider {
   instructions: string;
 }
 
-/** A header of this connector's own, on the drafts it writes and never on what it sends. */
-export const DRAFT_LABEL = "X-Connector-Draft";
+/** How the Message-ID of a draft written here begins; it is taken off when the draft is sent. Yahoo gives no header it doesn't know. */
+export const DRAFT_ID = "<connector-draft-";
 
 export const ICLOUD: Provider = {
   id: "icloud",

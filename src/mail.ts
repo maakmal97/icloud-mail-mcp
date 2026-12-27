@@ -3,7 +3,7 @@ import PostalMime, { type Email, decodeWords } from "postal-mime";
 import { ImapClient, ImapError, type ImapValue, type Transport, astring, asText, quote } from "./imap";
 import { type AttachmentKind, attachmentText, kindOf } from "./attachments";
 import { type Protection, ROW_FIELDS, type Row, type WayOut, groupSenders, headerFields, isBulkHeader, peopleIn, senderKey, signed, sortOut, summarise, wayOut, words } from "./cleanup";
-import { DRAFT_LABEL, provider } from "./provider";
+import { DRAFT_ID, provider } from "./provider";
 import { type Node, type Parts, fits, hasNot, imapDate, onlyTheServerKnows, parseQuery, render, sinceMoment } from "./query";
 import { htmlToText, pageOf, shortenLinks, structuredData, tidy } from "./text";
 import { type Threadable, baseSubject, groupThreads, idsIn, withoutQuoted } from "./threads";
@@ -58,7 +58,7 @@ interface Head extends Threadable {
   to: string;
   unread: boolean;
   replied: boolean;
-  /** Written as a draft: moved to Trash it keeps the server's mark or this connector's label, and was never sent from there. */
+  /** Written as a draft: moved to Trash it keeps the server's mark or this connector's id, and was never sent from there. */
   draft: boolean;
   automatic: boolean;
 }
@@ -197,7 +197,7 @@ export interface SearchCriteria {
 }
 
 const HEAD_FIELDS =
-  "BODY.PEEK[HEADER.FIELDS (FROM REPLY-TO TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES LIST-ID LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED X-CONNECTOR-DRAFT CONTENT-TYPE CONTENT-TRANSFER-ENCODING)]";
+  "BODY.PEEK[HEADER.FIELDS (FROM REPLY-TO TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES LIST-ID LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED CONTENT-TYPE CONTENT-TRANSFER-ENCODING)]";
 /** Enough of the body to show how a message starts. */
 const SNIPPET_BYTES = 8000;
 const SNIPPET_CHARS = 200;
@@ -547,6 +547,9 @@ export class MailSession {
           ? addresses([...(email.to ?? []), ...(email.cc ?? [])])
           : [...from, ...addresses(email.replyTo ?? []), ...addresses([...(email.to ?? []), ...(email.cc ?? [])])];
         const date = (email.date && safeIso(email.date)) || internalDate(m.get("INTERNALDATE"));
+        const id = idsIn(email.messageId)[0] ?? null;
+        // A draft of ours in Trash: under the id it is sent with, it meets its copy in Sent.
+        const ours = mine && box.special_use === "Trash" && !!id?.startsWith(DRAFT_ID);
         out.push({
           mailbox: box.name,
           role: box.special_use ?? "",
@@ -556,13 +559,13 @@ export class MailSession {
           from: addr(email.from ? [email.from] : []),
           to: addr(email.to ?? []),
           subject: email.subject ?? "",
-          message_id: idsIn(email.messageId)[0] ?? null,
+          message_id: ours ? id!.replace(DRAFT_ID, "<") : id,
           refs: refsOf(email),
           mine,
           others: [...new Set(people)].filter((a) => a !== own),
           unread: !hasFlag(m.get("FLAGS"), "\\Seen"),
           replied: hasFlag(m.get("FLAGS"), "\\Answered"),
-          draft: hasFlag(m.get("FLAGS"), "\\Draft") || (mine && email.headers.some((h) => h.key === DRAFT_LABEL.toLowerCase())),
+          draft: hasFlag(m.get("FLAGS"), "\\Draft") || ours,
           automatic: isBulk(email) || [...from, ...addresses(email.replyTo ?? [])].some((a) => AUTOMATIC.test(a)),
         });
       }
