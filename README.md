@@ -123,7 +123,7 @@ In the same settings you can set each tool to run by itself, ask first, or stay 
 
 ## Name and icon
 
-The server sends its name and icon (`assets/icon.svg`, as PNGs in `src/icon.ts`) to every app that asks. Claude's connector list has been reported to ignore that and show the icon of the web address's domain instead, which for `workers.dev` is Cloudflare's. An address on a domain of your own would be the way around it.
+The server sends its name and icon to every app that asks. The icon is drawn by Ambient, from one recipe for every app; `tools/icons.mjs` writes it into `src/icon.ts`. Claude's connector list has been reported to ignore that and show the icon of the web address's domain instead, which for `workers.dev` is Cloudflare's. An address on a domain of your own would be the way around it.
 
 ## Limits
 

@@ -57,10 +57,10 @@ export interface Env {
 const SCOPE = "mail:read";
 const ORGANIZE = "mail:organize";
 const SEND = "mail:send";
-const VERSION = "2.1.0";
+const VERSION = "2.1.1";
 useProvider((moduleEnv as unknown as Env).PROVIDER);
 const { id: ID, title: TITLE } = provider;
-const { ICON_32, ICON_128 } = ICONS_FOR[ID];
+const { HOME, ICON_32, ICON_96 } = ICONS_FOR[ID];
 const PUBLIC_URL = String((moduleEnv as unknown as Env).PUBLIC_URL ?? "").replace(/\/+$/, "");
 
 // ---- MCP server -------------------------------------------------------------
@@ -225,7 +225,7 @@ function createServer(env: Env, scopes: string[]) {
       description: `Read, organise, ${provider.cleanUp ? "clear out, " : ""}draft and send ${TITLE}.`,
       websiteUrl: PUBLIC_URL,
       // Inline, since Claude does not fetch an icon from a link.
-      icons: [{ src: `data:image/png;base64,${ICON_128}`, mimeType: "image/png", sizes: ["128x128"] }],
+      icons: [{ src: `data:image/png;base64,${ICON_96}`, mimeType: "image/png", sizes: ["96x96"] }],
     },
     {
       instructions: missing.length
@@ -842,7 +842,7 @@ function page(title: string, body: string, status = 200, extra?: Headers): Respo
     if (k.toLowerCase() !== "set-cookie" && !headers.has(k)) headers.set(k, v);
   });
   const html = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${escape(title)}</title><link rel="icon" href="/icon.png" type="image/png">
+<title>${escape(title)}</title><link rel="icon" href="/favicon.png" type="image/png"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem;color:#1d1d1f}
 input[type=password]{width:100%;padding:.6rem;font-size:1rem;margin:.5rem 0 1rem;box-sizing:border-box}
 button{padding:.6rem 1.2rem;font-size:1rem;margin-right:.5rem}.logo{display:block;border-radius:14px;margin-bottom:1rem}.warn{color:#b3261e}.muted{color:#6e6e73;font-size:.9rem}.pick{display:flex;gap:.75rem;margin:0 0 1rem}.pick input{width:1.4rem;height:1.4rem;flex:none}</style>
@@ -998,8 +998,8 @@ async function authorize(request: Request, env: Env): Promise<Response> {
 }
 
 const ICONS: Record<string, string> = {
-  "/icon.png": ICON_128,
-  "/apple-touch-icon.png": ICON_128,
+  "/icon.png": HOME,
+  "/apple-touch-icon.png": HOME,
   "/favicon.png": ICON_32,
   "/favicon.ico": ICON_32, // Browsers go by the content, not the name.
 };
