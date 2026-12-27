@@ -333,6 +333,17 @@ check("the conversation shows the draft and still waits", conv?.draft?.uid === f
 out = parsed(await call("save_draft", { reply_to: { uid: 201 }, body: "Second version.", replaces_uid: first }));
 const drafts = await box("Drafts");
 check("a new version replaces the old, which goes to Trash", drafts.length === 1 && drafts[0].uid === out.uid && (await box("trash")).some((m) => m.snippet.startsWith("It is 5 Jalan")), JSON.stringify(drafts.map((d) => d.uid)));
+const site = async (waiting_on) => (await convs({ waiting_on })).find((c) => c.subject === "Site visit");
+conv = await site("you");
+check("a replaced draft is no answer: the conversation still waits", conv?.draft?.uid === out.uid, JSON.stringify(await site("any")));
+const binned = (await box("trash")).find((m) => m.snippet.startsWith("It is 5 Jalan")).uid;
+let whole = parsed(await call("read_thread", { uid: 201 }));
+check("nor is it part of the conversation", whole.messages.filter((m) => m.sent_by_you && !m.is_draft).every((m) => m.mailbox !== "Trash" && m.mailbox !== "Deleted Messages"), JSON.stringify(whole.messages.map((m) => [m.mailbox, m.uid, m.is_draft])));
+whole = parsed(await call("read_thread", { mailbox: "trash", uid: binned }));
+check("opened itself, it is shown as a draft among the rest", whole.messages.some((m) => m.uid === binned && m.is_draft && /^It is 5 Jalan/.test(m.body)) && whole.messages.some((m) => m.mailbox === "INBOX" && m.uid === 201), JSON.stringify(whole.messages.map((m) => [m.mailbox, m.uid, m.is_draft])));
+const spare = parsed(await call("save_draft", { reply_to: { uid: 201 }, body: "Third version." }));
+await call("trash_messages", { mailbox: "drafts", uids: [spare.uid] });
+check("a draft thrown away is no answer either", (await site("you"))?.draft?.uid === out.uid, JSON.stringify(await site("any")));
 bad = await call("save_draft", { body: "x", to: ["a@b.example"], replaces_uid: 12345 });
 check("replacing a draft that is gone writes nothing", bad.isError && (await box("Drafts")).length === 1);
 const outbox = () => JSON.parse(fs.readFileSync(process.env.FAKE_SMTP_LOG || "/tmp/fake-smtp.json", "utf8"));
@@ -347,6 +358,9 @@ check("a draft is sent over TLS, signed in, to its recipients", sentNow.sent && 
 check("the sent reply is threaded", /^In-Reply-To: <visit-3@client\.example>/m.test(last.raw) && last.raw.includes("<visit-1@client.example>") && last.raw.includes("> Would Thursday suit?"), last.raw.slice(0, 700));
 check("then the draft is gone, Sent has it and the original is marked replied", (await box("Drafts")).length === 0 && (await box("sent")).some((m) => m.uid === sentNow.sent_copy.uid) && (await box("INBOX")).find((m) => m.uid === 201).replied);
 check("and the conversation no longer waits on the owner", !(await convs({ waiting_on: "you" })).some((c) => c.subject === "Site visit"));
+const spent = (await box("trash")).find((m) => m.snippet.startsWith("Second version")).uid;
+whole = parsed(await call("read_thread", { mailbox: "trash", uid: spent }));
+check("opened from a sent draft's copy in Trash, the conversation is whole", whole.messages.some((m) => m.uid === 201) && whole.messages.filter((m) => /^Second version/.test(m.body)).length === 1, JSON.stringify(whole.messages.map((m) => [m.mailbox, m.uid, m.is_draft])));
 
 sentNow = parsed(await call("send_message", { to: ["Zoë Lim <zoe@friend.example>"], bcc: ["quiet@friend.example"], subject: "Café – mañana 🎉", body: ".leading dot\nfrom me", attachments: [{ filename: "résumé.txt", content_base64: Buffer.from("hello").toString("base64") }, { mailbox: "trash", uid: 8, index: 0 }] }));
 last = outbox().at(-1);
@@ -362,6 +376,8 @@ check("a forward carries the original's words and files", /^Subject: Fwd: Bookin
 await control("XDRAFT <café@x.example>");
 parsed(await call("send_draft", { uid: 900, to: ["ann@friend.example"], subject: "Odd id" }));
 check("a draft's own id goes out only as printable ASCII", /^Message-ID: <[0-9a-f-]{36}@example\.com>\r$/m.test(outbox().at(-1).raw), /^Message-ID:.*/m.exec(outbox().at(-1).raw)?.[0]);
+conv = (await convs({ waiting_on: "any" })).find((c) => c.subject === "Odd id");
+check("and it counts once, though its copy in Trash has the odd id", conv?.message_count === 1 && conv.waiting_on === "them", JSON.stringify(conv));
 
 let count = outbox().length;
 bad = await call("send_message", { to: ["ok@friend.example", "reject@friend.example"], subject: "x", body: "x" });
