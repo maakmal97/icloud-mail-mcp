@@ -241,7 +241,8 @@ function fetchItems(msg, seq, spec) {
   if (spec.includes("BODYSTRUCTURE")) parts.push(`BODYSTRUCTURE ${structure(msg.raw)}`);
   const hf = /BODY\.PEEK\[HEADER\.FIELDS \(([^)]*)\)\]/.exec(spec);
   if (hf) {
-    const want = hf[1].split(" ");
+    // Yahoo gives no header it doesn't know, and doesn't say so.
+    const want = hf[1].split(" ").filter((h) => !YAHOO || !h.startsWith("X-"));
     const lines = msg.raw.split("\r\n\r\n")[0].split(/\r\n(?![ \t])/).filter((l) => want.includes(l.split(":")[0].toUpperCase()));
     lit(`BODY[HEADER.FIELDS (${hf[1]})]`, `${lines.join("\r\n")}\r\n\r\n`);
   }

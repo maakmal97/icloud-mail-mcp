@@ -1,6 +1,6 @@
 {
   "name": "icloud-mail-mcp",
-  "version": "2.1.5",
+  "version": "2.1.6",
   "description": "iCloud Mail and Yahoo Mail MCP servers for Claude, on Cloudflare Workers",
   "scripts": {
     "dev": "wrangler dev",
