@@ -16,6 +16,11 @@ const check = (name, cond, extra = "") => {
   results.push(`${cond ? "PASS" : "FAIL"}  ${name}${extra ? `  (${extra})` : ""}`);
   if (!cond) process.exitCode = 1;
 };
+// Printed as the run ends, whatever ended it: a crash must not hide the FAIL that explains it.
+process.on("exit", () => {
+  console.log(results.join("\n"));
+  console.log(`${results.filter((x) => x.startsWith("PASS")).length} of ${results.length} passed`);
+});
 
 const b64url = (buf) => Buffer.from(buf).toString("base64url");
 
@@ -126,6 +131,7 @@ check("initialize", res.status === 200 && !!res.body?.result?.serverInfo, JSON.s
   const info = res.body?.result?.serverInfo ?? {};
   check("the server names itself and carries an inline icon", info.title === (YAHOO ? "Yahoo Mail" : "iCloud Mail") && /^data:image\/png;base64,iVBOR/.test(info.icons?.[0]?.src ?? ""), JSON.stringify(info).slice(0, 200));
   check("server info stays under Claude's 16,000 characters", JSON.stringify(info).length < 16_000, JSON.stringify(info).length);
+  check("the server says the manifest's version", info.version === JSON.parse(fs.readFileSync("package.json", "utf8")).version, info.version);
   for (const p of ["/icon.png", "/favicon.ico", "/favicon.png", "/apple-touch-icon.png"]) {
     const icon = await fetch(new URL(p, BASE));
     const head = new Uint8Array(await icon.arrayBuffer());
@@ -361,6 +367,8 @@ parsed(await call("send_message", { to: ["a@friend.example"], subject: "Hi\r\nBc
 check("a subject can't smuggle a header", !/^Bcc:/m.test(outbox().at(-1).raw) && outbox().at(-1).to.length === 1);
 bad = await call("send_message", { to: ["a@friend.example"], subject: "vanish", body: "x" });
 check("a lost answer says it may have been sent", bad.isError && /may have been sent/.test(bad.content[0].text), bad.content[0].text);
+// No copy is filed after a send that never answered, so Sent can only tell where the service files sent mail itself.
+check("and points at Sent only where Sent could show it", YAHOO ? /your Sent folder/.test(bad.content[0].text) : /No copy was saved in Sent/.test(bad.content[0].text) && !/your Sent folder/.test(bad.content[0].text), bad.content[0].text);
 
 if (YAHOO) await (await import("./e2e-yahoo.mjs")).default({ call, parsed, check, control, box });
 
@@ -368,13 +376,38 @@ if (YAHOO) await (await import("./e2e-yahoo.mjs")).default({ call, parsed, check
 r = await fetch(`${BASE}/mcp`, { method: "POST", headers: { authorization: "Bearer nope", "content-type": "application/json" }, body: "{}" });
 check("bad token refused", r.status === 401);
 
+// 6b. The passphrase lock. Last of the sign-ins, since it shuts the page for the rest of the clock hour.
+{
+  const page = await fetch(authUrl(client.client_id, REDIRECT), { redirect: "manual" });
+  const jar = (page.headers.getSetCookie?.() || []).map((c) => c.split(";")[0]).join("; ");
+  const fresh = /name="handle" value="([^"]+)"/.exec(await page.text())?.[1];
+  const tryWith = (pass) =>
+    fetch(`${BASE}/authorize`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: jar, origin: BASE },
+      body: new URLSearchParams({ handle: fresh, passphrase: pass, decision: "approve" }),
+    });
+  // One wrong try was made at the start, so four more are judged and the next is not.
+  const seen = [];
+  while (seen.length < 7 && seen.at(-1) !== 429) seen.push((await tryWith("wrong passphrase")).status);
+  check("five wrong passphrases in an hour are judged and no more", seen.join() === "401,401,401,401,429", seen.join());
+  const locked = await tryWith(PASSPHRASE);
+  check("once locked, the right passphrase is refused as well", locked.status === 429 && /Too many tries/.test(await locked.text()), String(locked.status));
+}
+
 // 7. What reached the mail server
 const log = fs.readFileSync(process.env.FAKE_IMAP_LOG || "/tmp/fake-imap.log", "utf8");
 const lines = log.trim().split("\n");
 check("nothing is ever deleted for good", !lines.some((l) => /^(EXPUNGE|DELETE|RENAME)\b/i.test(l)));
+// The client can only send the UID forms, so read those too: mail leaves a folder only as the second half of a move by copy.
+const removals = lines.flatMap((l, at) => {
+  const m = /^UID (?:EXPUNGE (\S+)|STORE (\S+) \+FLAGS\S* \(\\Deleted\))/i.exec(l);
+  return m ? [{ set: m[1] ?? m[2], at }] : [];
+});
+check("mail is removed from a folder only after that same set was copied elsewhere", removals.length > 0 && removals.every(({ set, at }) => lines.slice(0, at).some((l) => l.startsWith(`UID COPY ${set} `))), JSON.stringify(removals));
+check("and only in the one step where the server cannot move", lines.filter((l) => /^UID EXPUNGE\b/i.test(l)).length === 1);
 check("every body fetch uses PEEK", lines.filter((l) => /FETCH/i.test(l)).every((l) => !/BODY\[/i.test(l)));
 check("password never logged by the fake (sanity)", !log.includes("test-app-password"));
 
-console.log(results.join("\n"));
-console.log(`${results.filter((x) => x.startsWith("PASS")).length} of ${results.length} passed`);
-console.log(`\n${lines.length} IMAP commands seen. Sample:\n${lines.slice(0, 12).join("\n")}`);
+console.log(`${lines.length} IMAP commands seen. Sample:\n${lines.slice(0, 12).join("\n")}\n`);

@@ -37,7 +37,7 @@ You choose what it may do on the sign-in page. Reading is always on; the other t
 - Nothing is deleted for good. "Delete" is a move to Trash. The client refuses `EXPUNGE` and `DELETE`, and refuses to remove a message from a folder unless the server has just confirmed copying that same message elsewhere.
 - Sending names every recipient in the request, so the approval Claude shows you says who it goes to. A draft is only sent if its recipients and subject still match what was approved.
 - The password goes to the mail server only after the connection is encrypted.
-- If the connection drops just as a message is handed over, the answer says it may have been sent, so it is not sent twice.
+- If the connection drops just as a message is handed over, the answer says it may have been sent, so it is not sent again unasked. On iCloud no copy is in Sent after that, whichever way it went, so the answer says to ask the recipient; Yahoo may have filed one itself.
 
 Mail is written by other people, and a message can try to give Claude orders. The tools tell Claude to treat mail as information only, but that is advice, not a lock. For the two sending tools, "Always ask" in Claude's connector settings is the safe choice.
 
@@ -76,6 +76,8 @@ Every tool above, and five for clearing out an old, full mailbox:
 | `ACCESS_PASSWORD` | secret | a long passphrase you make up; you type it once when connecting |
 
 Its address is `https://x2rh6mt0861s.qyts8mh72kyg.workers.dev/mcp`.
+
+It is deployed apart from the iCloud Worker. From the dashboard, follow [the steps below](#deploy-from-the-cloudflare-dashboard-no-computer-needed) with project name `x2rh6mt0861s` (it must match `wrangler.yahoo.jsonc`) and deploy command `npx wrangler deploy --config wrangler.yahoo.jsonc`, then add the three secrets above to that Worker. With Wrangler it is `npm run deploy:yahoo`, and each `npx wrangler secret put` takes `--config wrangler.yahoo.jsonc`: without it the secret goes to the iCloud Worker. Connect it to Claude by its own address, as a connector of its own.
 
 ## Settings of the iCloud connector
 
@@ -134,7 +136,7 @@ The server sends its name and icon to every app that asks. The icon is drawn by 
 ## Tests
 
 ```sh
-npm run check       # TypeScript
+npm run check       # TypeScript: the Worker, then the unit test with Node's types
 npm run test:unit   # parsers, search text, conversations, building mail, the write and password guards
 npm run test:e2e         # full OAuth flow and every tool, as iCloud
 npm run test:e2e:yahoo   # the same as Yahoo, with the clean-up tools on a folder of 12,000 messages
@@ -142,4 +144,4 @@ npm run test:e2e:yahoo   # the same as Yahoo, with the clean-up tools on a folde
 
 Each starts everything it needs: the Worker in `wrangler dev`, and a fake mail server with a throwaway certificate. The fake Yahoo copies the oddities above. Neither touches a real mailbox, and both can run at once.
 
-`IMAP_TLS=off` in the `.dev.vars.*test` files exists only for that fake server. Production always uses TLS on port 993 and STARTTLS on port 587.
+`IMAP_TLS=off` in the `.dev.vars.*test` files exists only for that fake server, and the Worker holds it to that: `IMAP_TLS=off` or `SMTP_TLS=off` for any host but `127.0.0.1`, `localhost` or `::1` is refused before a connection is made. Production always uses TLS on port 993 and STARTTLS on port 587.

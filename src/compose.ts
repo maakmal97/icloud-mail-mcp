@@ -29,6 +29,12 @@ export const MAX_FILES_BYTES = 14 * 1024 * 1024;
 const encoder = new TextEncoder();
 const CRLF = "\r\n";
 
+/**
+ * An id as it may be written into a header. The sender of an answered message chose it, so
+ * anything but printable ASCII that fits a header line (998 bytes at most) is left out.
+ */
+const plainId = (id: string | undefined): id is string => !!id && /^<[\x21-\x3b\x3d\x3f-\x7e]{1,900}>$/.test(id);
+
 export interface Address {
   name: string;
   address: string;
@@ -101,7 +107,7 @@ function filePart(f: OutFile): Uint8Array[] {
   const ascii = /^[\x20-\x7e]*$/.test(clean);
   const type = /^[\w.+-]+\/[\w.+-]+$/.test(f.mime_type) && !/^(message|multipart)\//i.test(f.mime_type) ? f.mime_type : "application/octet-stream";
   const name = ascii ? `filename="${clean}"` : `filename*=UTF-8''${encodeURIComponent(clean).replace(/['()*!]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`;
-  const id = f.content_id && idsIn(`<${f.content_id.replace(/[<>]/g, "")}>`)[0];
+  const id = f.content_id && idsIn(`<${f.content_id.replace(/[<>]/g, "")}>`).filter(plainId)[0];
   const head = [
     `Content-Type: ${type}`,
     "Content-Transfer-Encoding: base64",
@@ -123,7 +129,8 @@ export function buildMessage(o: Outgoing, now = new Date()): { raw: Uint8Array; 
   const messageId = `<${crypto.randomUUID()}@${parseAddress(o.from).address.split("@")[1]}>`;
   const boundary = () => `=_${crypto.randomUUID()}`;
   const list = (name: string, values: string[]) => (values.length ? [`${name}: ${values.map(addressHeader).join(`,${CRLF} `)}`] : []);
-  const refs = o.references ?? [];
+  const inReplyTo = plainId(o.inReplyTo) ? o.inReplyTo : undefined;
+  const refs = (o.references ?? []).filter(plainId);
   const keptRefs = refs.length > 20 ? [refs[0], ...refs.slice(-19)] : refs;
   const head = [
     `From: ${addressHeader(o.from)}`,
@@ -133,7 +140,7 @@ export function buildMessage(o: Outgoing, now = new Date()): { raw: Uint8Array; 
     `Subject: ${encodeWords(o.subject)}`,
     `Date: ${now.toUTCString().replace("GMT", "+0000")}`,
     `Message-ID: ${messageId}`,
-    ...(o.inReplyTo ? [`In-Reply-To: ${o.inReplyTo}`] : []),
+    ...(inReplyTo ? [`In-Reply-To: ${inReplyTo}`] : []),
     ...(keptRefs.length ? [`References: ${keptRefs.join(`${CRLF} `)}`] : []),
     "MIME-Version: 1.0",
   ];
