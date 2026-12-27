@@ -69,6 +69,7 @@ Every tool above, and five for clearing out an old, full mailbox:
 - **Unsubscribing** uses a link only if Yahoo confirms that the sender signed the message, and only on a public https site; never for spam.
 - A plan is kept for 8 days in the Worker's storage as message ids and sizes, never senders, subjects or text.
 - Yahoo ignores "not" in searches and shortens long results without saying so, so the connector does those parts itself.
+- Yahoo takes the draft mark off a draft moved to Trash. The connector puts a header of its own, `X-Connector-Draft`, on the drafts it writes there, so that one thrown away is not taken for a reply you sent. It is removed when the connector sends the draft; the Yahoo app may leave it in.
 
 | Name | Kind | Value |
 |---|---|---|

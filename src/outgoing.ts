@@ -2,6 +2,7 @@
 import type { Email } from "postal-mime";
 import { type OutFile, type Outgoing, buildMessage, escapeHtml, innerHtml, parseAddress, plainId, rewriteHeader, textToHtml, uniqueAddresses } from "./compose";
 import { type MailConfig, type MailSession, addresses, refsOf, withMail } from "./mail";
+import { DRAFT_LABEL, provider } from "./provider";
 import { type SmtpConfig, sendMail } from "./smtp";
 import { htmlToText } from "./text";
 import { baseSubject, idsIn } from "./threads";
@@ -177,7 +178,7 @@ export async function saveDraft(cfg: SendConfig, input: ComposeInput, replaces?:
         if (inReplyTo) Object.assign(message, { inReplyTo, references: refsOf(old.email) });
       }
       const { raw, messageId } = buildMessage(message);
-      const saved = await s.file("Drafts", raw, messageId);
+      const saved = await s.file("Drafts", provider.losesDraftMark ? rewriteHeader(raw, [], [`${DRAFT_LABEL}: yes`]) : raw, messageId);
       const warnings: string[] = [];
       if (old) await attempt(warnings, "The earlier version could not be moved to Trash", () => s.trash(old.mailbox, [replaces!]));
       return { saved: true, ...saved, ...describe(message), ...(warnings.length ? { warnings } : {}) };
@@ -241,7 +242,7 @@ export async function sendDraft(cfg: SendConfig, uid: number, expected: { to: st
   const messageId = idsIn(email.messageId).filter(plainId)[0] ?? `<${crypto.randomUUID()}@${own.split("@")[1]}>`;
   const raw = rewriteHeader(
     draft.raw,
-    ["Date", "Message-ID", "X-Apple-*", "X-Uniform-Type-Identifier", "X-Universally-Unique-Identifier", ...(hasSender ? [] : ["From"])],
+    ["Date", "Message-ID", DRAFT_LABEL, "X-Apple-*", "X-Uniform-Type-Identifier", "X-Universally-Unique-Identifier", ...(hasSender ? [] : ["From"])],
     [`Date: ${new Date().toUTCString().replace("GMT", "+0000")}`, `Message-ID: ${messageId}`, ...(hasSender ? [] : [`From: ${own}`])],
   );
   await sendMail(cfg.smtp, own, everyone, rewriteHeader(raw, ["Bcc"]));

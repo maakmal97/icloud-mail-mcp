@@ -355,6 +355,7 @@ check("a draft that says something else is not sent", bad.isError && /mei@client
 let sentNow = parsed(await call("send_draft", { uid: out.uid, to: ["mei@client.example"], subject: "Re: Site visit" }));
 let last = outbox().at(-1);
 check("a draft is sent over TLS, signed in, to its recipients", sentNow.sent && last.encrypted && last.authed && last.from === "test@example.com" && last.to.join() === "mei@client.example", JSON.stringify([sentNow, last && { ...last, raw: undefined }]));
+check("what is sent carries no draft label", !/^X-Connector-Draft:/im.test(last.raw), /^X-Connector-Draft:.*/im.exec(last.raw)?.[0]);
 check("the sent reply is threaded", /^In-Reply-To: <visit-3@client\.example>/m.test(last.raw) && last.raw.includes("<visit-1@client.example>") && last.raw.includes("> Would Thursday suit?"), last.raw.slice(0, 700));
 check("then the draft is gone, Sent has it and the original is marked replied", (await box("Drafts")).length === 0 && (await box("sent")).some((m) => m.uid === sentNow.sent_copy.uid) && (await box("INBOX")).find((m) => m.uid === 201).replied);
 check("and the conversation no longer waits on the owner", !(await convs({ waiting_on: "you" })).some((c) => c.subject === "Site visit"));
@@ -377,7 +378,8 @@ await control("XDRAFT <café@x.example>");
 parsed(await call("send_draft", { uid: 900, to: ["ann@friend.example"], subject: "Odd id" }));
 check("a draft's own id goes out only as printable ASCII", /^Message-ID: <[0-9a-f-]{36}@example\.com>\r$/m.test(outbox().at(-1).raw), /^Message-ID:.*/m.exec(outbox().at(-1).raw)?.[0]);
 conv = (await convs({ waiting_on: "any" })).find((c) => c.subject === "Odd id");
-check("and it counts once, though its copy in Trash has the odd id", conv?.message_count === 1 && conv.waiting_on === "them", JSON.stringify(conv));
+// Yahoo keeps no mark on a draft another app wrote.
+if (!YAHOO) check("and it counts once, though its copy in Trash has the odd id", conv?.message_count === 1 && conv.waiting_on === "them", JSON.stringify(conv));
 
 let count = outbox().length;
 bad = await call("send_message", { to: ["ok@friend.example", "reject@friend.example"], subject: "x", body: "x" });
