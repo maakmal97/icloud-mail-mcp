@@ -3,7 +3,7 @@ import { ImapClient, tokenize } from "../src/imap";
 import { encodeMailbox, decodeMailbox } from "../src/utf7";
 import { copyUids, fileNames, fetchMap } from "../src/mail";
 import { buildMessage, encodeWords, parseAddress, quotedPrintable, rewriteHeader, uniqueAddresses } from "../src/compose";
-import { type Row, headerFields, isBulkHeader, mainDomain, oneClick, peopleIn, publicHttps, senderKey, signed, sortOut, wayOut } from "../src/cleanup";
+import { type Row, headerFields, isBulkHeader, mainDomain, oneClick, peopleIn, publicHttps, senderKey, signed, sortOut, summarise, wayOut } from "../src/cleanup";
 import { fits, hasNot, imapDate, onlyTheServerKnows, parseQuery } from "../src/query";
 import { dotStuff, sendMail } from "../src/smtp";
 import { baseSubject, groupThreads, withoutQuoted } from "../src/threads";
@@ -25,6 +25,14 @@ assert.deepEqual(tokenize(["* OK NIL"], 2), ["OK", null]);
 // UTF-7
 for (const s of ["INBOX", "Résumé", "A&B", "日本語", "Sent Messages"]) assert.equal(decodeMailbox(encodeMailbox(s)), s);
 assert.equal(encodeMailbox("Résumé"), "R&AOk-sum&AOk-");
+
+// Order mail from a shop that also sends adverts is pointed out in a plan
+const looks = (subject: string) => {
+  const row = { uid: 1, from: "shop@shop.example", name: "Shop", to: "", cc: "", subject, day: 0, time: 1, size: 1, unread: false, starred: false, replied: false, bulk: true, files: false } satisfies Row;
+  return "worth_a_look" in summarise({ go: [row], held: { starred: [], replied: [], people: [] } });
+};
+for (const t of ["Order Received (Shop.com #C0001)", "Order Dispatched", "Order Delivered", "Your order has shipped", "Your Shop.com order #12", "Thanks for your purchase, Sam", "Thank you for your booking"]) assert.ok(looks(t), t);
+for (const t of ["You've now got free delivery on all orders", "Pre-order now", "In order to win", "20% off your next order"]) assert.ok(!looks(t), t);
 
 // Dates and HTML
 assert.equal(imapDate("2026-07-01"), "1-Jul-2026");

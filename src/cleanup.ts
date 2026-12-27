@@ -163,7 +163,7 @@ export type Protection = "starred" | "replied" | "people";
 
 /** Mail that is often wanted later, whoever sent it. */
 const KEEPSAKES =
-  /\b(invoices?|receipts?|statements?|contracts?|agreements?|warranty|insurance|policy|tax|refunds?|bookings?|reservations?|itinerary|e-?tickets?|boarding|payslip|salary|offer letter|licen[cs]e|passwords?|recovery|verify|verification|security alert|price change|renew(?:al|s)?|expir(?:es|ing|y)|invois|resit|penyata|cukai|tempahan|insurans|perjanjian|kata laluan)\b/i;
+  /\b(order (?:received|confirmed|confirmation|placed|processed|dispatched|shipped|delivered|update|summary|number|no\b|#)|your (?:[\w.]+ )?order (?:has|is|was|from|of|no\b|number|#)|(?:dispatched|shipped)|(?:thanks|thank you) for (?:your |the )?(?:[\w.]+ )?(?:order|purchase|payment|booking)|payment (?:received|confirmation|successful)|pesanan|pembelian|invoices?|receipts?|statements?|contracts?|agreements?|warranty|insurance|policy|tax|refunds?|bookings?|reservations?|itinerary|e-?tickets?|boarding|payslip|salary|offer letter|licen[cs]e|passwords?|recovery|verify|verification|security alert|price change|renew(?:al|s)?|expir(?:es|ing|y)|invois|resit|penyata|cukai|tempahan|insurans|perjanjian|kata laluan)\b/i;
 
 export interface Verdict {
   go: Row[];

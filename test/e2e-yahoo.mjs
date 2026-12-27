@@ -68,6 +68,7 @@ export default async function yahoo({ call, parsed, check, control, box }) {
   await control("XSTAR Adverts 11433");
   let run = await tool("run_clean_up", { plan_id: small.plan_id, messages: small.messages });
   check("a message starred since the plan stays", run.left_in_place === 1 && run.moved === small.messages - 1 && run.remaining === 0, JSON.stringify([small.messages, run]));
+  check("and the owner is told why", /^1 starred or answered/.test(run.left_why ?? ""), run.left_why);
   const left = await tool("search_messages", { ...ADV, query: "from:shop-c.example older_than:1y after:2025-06-01 -subject:receipt is:unread", limit: 200 });
   check("and so does one left out by hand", left.messages.some((m) => m.uid === 11_430), JSON.stringify(left.messages.map((m) => m.uid)));
 
@@ -85,6 +86,24 @@ export default async function yahoo({ call, parsed, check, control, box }) {
   check("undo puts them all back", u.put_back === goA.length && u.remaining === 0 && u.to === "Adverts", JSON.stringify(u));
   check("the folder is whole again", (await tool("search_messages", { ...ADV, query: "from:shop-a.example", older_mail: true, limit: 1 })).total_matches === all.filter(shopA).length);
   bad(await call("run_clean_up", { plan_id: p.plan_id, messages: p.messages }), "and the plan does not start over by itself");
+
+  // A server that fails now and then
+  const some = { ...ADV, query: "from:shop-c.example older_than:1y after:2025-02-01 -subject:receipt" };
+  const count = async () => (await tool("search_messages", { ...some, limit: 1 })).total_matches;
+  const had = await count();
+  p = await tool("plan_clean_up", some);
+  const again = { plan_id: p.plan_id, messages: p.messages };
+  await control("XBUSY 2 9");
+  run = await tool("run_clean_up", again);
+  check("a busy server pauses a clean-up", !!run.paused && run.moved > 0 && run.remaining === p.messages - run.moved, JSON.stringify([p.messages, run]));
+  await control("XBUSY 1 1");
+  const more = await tool("run_clean_up", again);
+  check("and it goes on where it stopped, past a single failure", !more.paused && more.moved === p.messages - run.moved && more.remaining === 0 && !more.no_longer_there, JSON.stringify(more));
+  await control("XBUSY 1 9");
+  u = await tool("undo_clean_up", { plan_id: p.plan_id });
+  await control("XBUSY 0 0");
+  const rest = await tool("undo_clean_up", { plan_id: p.plan_id, from_step: u.next });
+  check("undo too, with nothing lost or counted twice", !!u.paused && u.put_back + rest.put_back === p.messages && !rest.no_longer_there && !rest.remaining && (await count()) === had, JSON.stringify([had, p.messages, u, rest]));
 
   p = await tool("plan_clean_up", { ...ADV, query: "from:shop-b", to: "archive" });
   await control("XVALIDITY");

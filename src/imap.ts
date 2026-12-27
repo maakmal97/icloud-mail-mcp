@@ -88,7 +88,7 @@ export class ImapClient {
     } catch (err) {
       // Never echo the command (it holds the password); keep only the server's reason.
       const reason = err instanceof Error ? err.message : String(err);
-      const help = provider.signInHelp && /AUTHENTICATIONFAILED|invalid credentials/i.test(reason) ? `. ${provider.signInHelp}` : "";
+      const help = provider.signInHelp && /AUTHENTICATIONFAILED|invalid credentials/i.test(reason) ? `. ${provider.signInHelp}` : /\[LIMIT\]|rate limit/i.test(reason) ? ". Too many sign-ins in a short time: wait several minutes, then make one call at a time." : "";
       throw new ImapError(`${provider.title.replace(" Mail", "")} sign-in failed: ${reason}${help}`);
     }
   }
