@@ -1,7 +1,7 @@
 {
   // The same code as wrangler.jsonc, serving the owner's Yahoo mailbox.
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "yahoo-mail-mcp",
+  "name": "x2rh6mt0861s",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-19",
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
@@ -15,7 +15,7 @@
   ],
   "vars": {
     "PROVIDER": "yahoo",
-    "PUBLIC_URL": "https://yahoo-mail-mcp.qyts8mh72kyg.workers.dev",
+    "PUBLIC_URL": "https://x2rh6mt0861s.qyts8mh72kyg.workers.dev",
     "ALLOWED_REDIRECT_HOSTS": "claude.ai,claude.com"
   }
   // Secrets (never in this file): YAHOO_EMAIL, YAHOO_APP_PASSWORD, ACCESS_PASSWORD

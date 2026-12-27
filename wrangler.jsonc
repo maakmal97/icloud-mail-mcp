@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "icloud-mail-mcp",
+  "name": "a29sr9v0t1g5",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-19",
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
@@ -12,7 +12,7 @@
   ],
   "vars": {
     // The Worker's own address, with no trailing slash.
-    "PUBLIC_URL": "https://icloud-mail-mcp.qyts8mh72kyg.workers.dev",
+    "PUBLIC_URL": "https://a29sr9v0t1g5.qyts8mh72kyg.workers.dev",
     // Only these hosts may receive access (Claude's connector callback).
     "ALLOWED_REDIRECT_HOSTS": "claude.ai,claude.com"
   }
