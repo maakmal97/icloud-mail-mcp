@@ -59,7 +59,7 @@ export interface Env {
 const SCOPE = "mail:read";
 const ORGANIZE = "mail:organize";
 const SEND = "mail:send";
-const VERSION = "2.1.2";
+const VERSION = "2.1.3";
 useProvider((moduleEnv as unknown as Env).PROVIDER);
 const { id: ID, title: TITLE } = provider;
 const { HOME, ICON_32, ICON_96 } = ICONS_FOR[ID];

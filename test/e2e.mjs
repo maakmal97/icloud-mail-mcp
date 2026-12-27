@@ -359,6 +359,10 @@ parsed(await call("send_message", { to: ["ann@friend.example"], forward: { mailb
 last = outbox().at(-1);
 check("a forward carries the original's words and files", /^Subject: Fwd: Booking confirmation 1433/m.test(last.raw) && last.raw.includes('filename="receipt.pdf"') && last.raw.includes("Forwarded message") && last.raw.includes("multipart/alternative"));
 
+await control("XDRAFT <café@x.example>");
+parsed(await call("send_draft", { uid: 900, to: ["ann@friend.example"], subject: "Odd id" }));
+check("a draft's own id goes out only as printable ASCII", /^Message-ID: <[0-9a-f-]{36}@example\.com>\r$/m.test(outbox().at(-1).raw), /^Message-ID:.*/m.exec(outbox().at(-1).raw)?.[0]);
+
 let count = outbox().length;
 bad = await call("send_message", { to: ["ok@friend.example", "reject@friend.example"], subject: "x", body: "x" });
 check("one refused address stops the whole message", bad.isError && /Not sent.*reject@friend\.example/.test(bad.content[0].text) && outbox().length === count, bad.content[0].text);

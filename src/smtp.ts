@@ -14,12 +14,7 @@ export interface SmtpConfig {
   timeoutMs?: number;
 }
 
-export class SmtpError extends Error {
-  /** True when the message had been handed over and the answer never came. */
-  constructor(message: string, readonly maybeSent = false) {
-    super(message);
-  }
-}
+export class SmtpError extends Error {}
 
 const encoder = new TextEncoder();
 const b64 = (s: string) => btoa(String.fromCharCode(...encoder.encode(s)));
@@ -168,7 +163,7 @@ export async function sendMail(cfg: SmtpConfig, from: string, recipients: string
       ? "It may have been sent: check with the recipient or your Sent folder before sending it again."
       : "It may have been sent. No copy was saved in Sent, so Sent cannot tell you: ask the recipient before sending it again.";
     throw handedOver
-      ? new SmtpError(`The connection failed just as the message was handed over (${why}). ${next}`, true)
+      ? new SmtpError(`The connection failed just as the message was handed over (${why}). ${next}`)
       : new SmtpError(`Not sent. ${why}`);
   } finally {
     clearTimeout(timer);
