@@ -149,4 +149,6 @@ npm run test:e2e:yahoo   # the same as Yahoo, with the clean-up tools on a folde
 
 Each starts everything it needs: the Worker in `wrangler dev`, and a fake mail server with a throwaway certificate. The fake Yahoo copies the oddities above. Neither touches a real mailbox, and both can run at once.
 
+GitHub runs all four on every pull request and every push to main (`.github/workflows/ci.yml`), with no secret. It deploys nothing and can't hold a deploy back: Cloudflare deploys main within a minute of a merge, so merge a pull request only once its run is green.
+
 `IMAP_TLS=off` in the `.dev.vars.*test` files exists only for that fake server, and the Worker holds it to that: `IMAP_TLS=off` or `SMTP_TLS=off` for any host but `127.0.0.1`, `localhost` or `::1` is refused before a connection is made. Production always uses TLS on port 993 and STARTTLS on port 587.

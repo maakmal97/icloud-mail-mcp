@@ -33,7 +33,7 @@ const CRLF = "\r\n";
  * An id as it may be written into a header. The sender of an answered message chose it, so
  * anything but printable ASCII that fits a header line (998 bytes at most) is left out.
  */
-const plainId = (id: string | undefined): id is string => !!id && /^<[\x21-\x3b\x3d\x3f-\x7e]{1,900}>$/.test(id);
+export const plainId = (id: string | undefined): id is string => !!id && /^<[\x21-\x3b\x3d\x3f-\x7e]{1,900}>$/.test(id);
 
 export interface Address {
   name: string;

@@ -1,6 +1,6 @@
 // Drafting and sending: turns what Claude asks for into one message, and puts it where it belongs.
 import type { Email } from "postal-mime";
-import { type OutFile, type Outgoing, buildMessage, escapeHtml, innerHtml, parseAddress, rewriteHeader, textToHtml, uniqueAddresses } from "./compose";
+import { type OutFile, type Outgoing, buildMessage, escapeHtml, innerHtml, parseAddress, plainId, rewriteHeader, textToHtml, uniqueAddresses } from "./compose";
 import { type MailConfig, type MailSession, addresses, refsOf, withMail } from "./mail";
 import { type SmtpConfig, sendMail } from "./smtp";
 import { htmlToText } from "./text";
@@ -238,7 +238,7 @@ export async function sendDraft(cfg: SendConfig, uid: number, expected: { to: st
 
   const own = parseAddress(cfg.from).address;
   const hasSender = addresses(email.from ? [email.from] : []).length > 0;
-  const messageId = idsIn(email.messageId)[0] ?? `<${crypto.randomUUID()}@${own.split("@")[1]}>`;
+  const messageId = idsIn(email.messageId).filter(plainId)[0] ?? `<${crypto.randomUUID()}@${own.split("@")[1]}>`;
   const raw = rewriteHeader(
     draft.raw,
     ["Date", "Message-ID", "X-Apple-*", "X-Uniform-Type-Identifier", "X-Universally-Unique-Identifier", ...(hasSender ? [] : ["From"])],
