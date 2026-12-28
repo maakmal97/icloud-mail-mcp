@@ -1,6 +1,6 @@
 // Drafting and sending: turns what Claude asks for into one message, and puts it where it belongs.
-import type { Email } from "postal-mime";
-import { type OutFile, type Outgoing, buildMessage, escapeHtml, innerHtml, parseAddress, plainId, rewriteHeader, textToHtml, uniqueAddresses } from "./compose";
+import { type Email, addressParser } from "postal-mime";
+import { type OutFile, type Outgoing, buildMessage, escapeHtml, headerValues, innerHtml, parseAddress, plainId, rewriteHeader, textToHtml, uniqueAddresses } from "./compose";
 import { type MailConfig, type MailSession, addresses, refsOf, withMail } from "./mail";
 import { DRAFT_ID, provider } from "./provider";
 import { type SmtpConfig, sendMail } from "./smtp";
@@ -13,6 +13,8 @@ export interface MessageRef {
 }
 
 export interface ComposeInput {
+  /** Another address of the owner's to send from, such as a Hide My Email address. */
+  from?: string;
   to?: string[];
   cc?: string[];
   bcc?: string[];
@@ -33,6 +35,9 @@ export interface SendConfig {
 }
 
 type Original = NonNullable<Awaited<ReturnType<MailSession["original"]>>>;
+
+/** All that is kept of the header of a draft from another address: mail apps note the usual one in fields of their own. */
+const PLAIN_FIELDS = ["To", "Cc", "Bcc", "Subject", "In-Reply-To", "References", "MIME-Version", "Content-*"];
 
 const MAX_QUOTED_CHARS = 100_000;
 
@@ -65,9 +70,17 @@ export function replyRecipients(email: Email, mine: boolean, all: boolean, own: 
   return { to: main, cc: uniqueAddresses(rest, [own, ...main.map((a) => parseAddress(a).address)]) };
 }
 
+/** Another address goes out bare: beside a hidden address, a name would give the owner away. */
+function senderOf(cfg: SendConfig, from: string | undefined): string {
+  if (!from) return cfg.from;
+  const { address } = parseAddress(from);
+  return address.toLowerCase() === parseAddress(cfg.from).address.toLowerCase() ? cfg.from : address;
+}
+
 async function build(s: MailSession, cfg: SendConfig, input: ComposeInput): Promise<Outgoing> {
   if (input.reply_to && input.forward) throw new Error("A message can be a reply or a forward, not both.");
   const own = parseAddress(cfg.from).address;
+  const from = senderOf(cfg, input.from);
   const ref = input.reply_to ?? input.forward;
   let original: Original | null = null;
   if (ref) {
@@ -99,7 +112,7 @@ async function build(s: MailSession, cfg: SendConfig, input: ComposeInput): Prom
   const auto = input.reply_to && original ? replyRecipients(original.email, original.mine, !!input.reply_all, own) : { to: [], cc: [] };
   const to = uniqueAddresses(input.to?.length ? input.to : auto.to);
   const taken = to.map((a) => parseAddress(a).address);
-  const cc = uniqueAddresses([...(input.cc ?? []), ...auto.cc], taken);
+  const cc = uniqueAddresses([...(input.cc ?? []), ...uniqueAddresses(auto.cc, [parseAddress(from).address])], taken);
   const bcc = uniqueAddresses(input.bcc ?? [], [...taken, ...cc.map((a) => parseAddress(a).address)]);
 
   let text = input.body ?? (input.html_body ? htmlToText(input.html_body) : "");
@@ -129,7 +142,7 @@ async function build(s: MailSession, cfg: SendConfig, input: ComposeInput): Prom
 
   const answered = input.reply_to && original ? idsIn(original.email.messageId)[0] : undefined;
   return {
-    from: cfg.from,
+    from,
     to,
     cc,
     bcc,
@@ -171,7 +184,8 @@ export async function saveDraft(cfg: SendConfig, input: ComposeInput, replaces?:
     cfg.mail,
     async (s) => {
       const old = replaces === undefined ? null : await onlyDraft(s, { mailbox: "drafts", uid: replaces });
-      const message = await build(s, cfg, input);
+      // A new version of a draft keeps the address the old one was from.
+      const message = await build(s, cfg, { ...input, from: input.from ?? (old?.email.from ? addresses([old.email.from])[0] : undefined) });
       // A new version of a draft stays in the conversation the old one answered.
       if (old && !message.inReplyTo) {
         const inReplyTo = idsIn(old.email.inReplyTo)[0];
@@ -212,7 +226,7 @@ export async function sendNew(cfg: SendConfig, input: ComposeInput) {
   const everyone = [...message.to, ...message.cc, ...message.bcc].map((a) => parseAddress(a).address);
   if (!everyone.length) throw new Error("Say who it goes to.");
   const { raw, messageId } = buildMessage(message);
-  await sendMail(cfg.smtp, parseAddress(cfg.from).address, everyone, rewriteHeader(raw, ["Bcc"]));
+  await sendMail(cfg.smtp, parseAddress(message.from).address, everyone, rewriteHeader(raw, ["Bcc"]));
   const ref = input.reply_to ?? input.forward;
   const after = await afterSending(cfg, raw, messageId, async (s) => {
     // Marking the original is a nicety: some folders don't take these flags.
@@ -224,7 +238,7 @@ export async function sendNew(cfg: SendConfig, input: ComposeInput) {
 const same = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x));
 
 /** Sends a draft as it stands, if it still says what the caller believes it says. */
-export async function sendDraft(cfg: SendConfig, uid: number, expected: { to: string[]; cc: string[]; bcc: string[]; subject: string }) {
+export async function sendDraft(cfg: SendConfig, uid: number, expected: { from?: string; to: string[]; cc: string[]; bcc: string[]; subject: string }) {
   const draft = await withMail(cfg.mail, (s) => onlyDraft(s, { mailbox: "drafts", uid }));
   const { email } = draft;
   const lists = { to: addresses(email.to ?? []), cc: addresses(email.cc ?? []), bcc: addresses(email.bcc ?? []) };
@@ -238,13 +252,23 @@ export async function sendDraft(cfg: SendConfig, uid: number, expected: { to: st
   const everyone = [...new Set([...lists.to, ...lists.cc, ...lists.bcc])].map((a) => parseAddress(a).address);
   if (!everyone.length) throw new Error("Not sent: the draft has no recipients.");
 
-  const own = parseAddress(cfg.from).address;
-  const hasSender = addresses(email.from ? [email.from] : []).length > 0;
-  const messageId = idsIn(email.messageId).filter(plainId)[0]?.replace(DRAFT_ID, "<") ?? `<${crypto.randomUUID()}@${own.split("@")[1]}>`;
+  const senders = new Set(addresses(headerValues(draft.raw, "From").flatMap((v) => addressParser(v))));
+  if (senders.size > 1) throw new Error(`Not sent: the draft has more than one sender (${[...senders].join(", ")}).`);
+  const [draftFrom] = senders;
+  const own = parseAddress(senderOf(cfg, draftFrom)).address;
+  const other = own !== parseAddress(cfg.from).address;
+  if ((other || expected.from) && parseAddress(expected.from ?? cfg.from).address.toLowerCase() !== own.toLowerCase()) {
+    throw new Error(`Not sent: the draft is from ${own}, which is not what was given. Read the draft again and confirm by giving that address as from.`);
+  }
+  const newFrom = other || !draftFrom;
+  const domain = own.split("@")[1].toLowerCase();
+  // An id on another domain would name the usual one.
+  const messageId = idsIn(email.messageId).filter((id) => plainId(id) && (!other || id.toLowerCase().endsWith(`@${domain}>`)))[0]?.replace(DRAFT_ID, "<") ?? `<${crypto.randomUUID()}@${domain}>`;
   const raw = rewriteHeader(
     draft.raw,
-    ["Date", "Message-ID", "X-Apple-*", "X-Uniform-Type-Identifier", "X-Universally-Unique-Identifier", ...(hasSender ? [] : ["From"])],
-    [`Date: ${new Date().toUTCString().replace("GMT", "+0000")}`, `Message-ID: ${messageId}`, ...(hasSender ? [] : [`From: ${own}`])],
+    ["Date", "Message-ID", "X-Apple-*", "X-Uniform-Type-Identifier", "X-Universally-Unique-Identifier", ...(newFrom ? ["From"] : [])],
+    [`Date: ${new Date().toUTCString().replace("GMT", "+0000")}`, `Message-ID: ${messageId}`, ...(newFrom ? [`From: ${own}`] : [])],
+    other ? PLAIN_FIELDS : undefined,
   );
   await sendMail(cfg.smtp, own, everyone, rewriteHeader(raw, ["Bcc"]));
   const after = await afterSending(cfg, raw, messageId, async (s) => {
@@ -252,5 +276,5 @@ export async function sendDraft(cfg: SendConfig, uid: number, expected: { to: st
     const answered = idsIn(email.inReplyTo)[0];
     if (answered) await s.markReplied(answered).catch(() => {});
   });
-  return { sent: true, ...lists, subject: email.subject ?? "", ...after };
+  return { sent: true, from: own, ...lists, subject: email.subject ?? "", ...after };
 }

@@ -35,7 +35,7 @@ You choose what it may do on the sign-in page. Reading is always on; the other t
 - Without the organise or send box, folders are opened with IMAP `EXAMINE`, which the server keeps read-only, and the client refuses every command that changes anything.
 - Reading never marks a message as read (`BODY.PEEK`).
 - Nothing is deleted for good. "Delete" is a move to Trash. The client refuses `EXPUNGE` and `DELETE`, and refuses to remove a message from a folder unless the server has just confirmed copying that same message elsewhere.
-- Sending names every recipient in the request, so the approval Claude shows you says who it goes to. A draft is only sent if its recipients and subject still match what was approved.
+- Sending names every recipient in the request, so the approval Claude shows you says who it goes to. A draft is only sent if its recipients and subject, and any sender but your usual address, still match what was approved.
 - The password goes to the mail server only after the connection is encrypted.
 - If the connection drops just as a message is handed over, the answer says it may have been sent, so it is not sent again unasked. On iCloud no copy is in Sent after that, whichever way it went, so the answer says to ask the recipient; Yahoo may have filed one itself.
 
@@ -132,6 +132,12 @@ Cloudflare can't roll a Worker back to a version from before its `migrations` la
 ## Name and icon
 
 The server sends its name and icon to every app that asks. The icon is drawn by Ambient, from one recipe for every app; `tools/icons.mjs` writes it into `src/icon.ts`. Claude's connector list has been reported to ignore that and show the icon of the web address's domain instead, which for `workers.dev` is Cloudflare's. An address on a domain of your own would be the way around it.
+
+## Sending from another address
+
+`save_draft` and `send_message` take `from`: an iCloud alias, or a Hide My Email address you have already made (Settings > your name > iCloud > Hide My Email). The connector can't make one, as Apple offers no way to. Your name is left off, and the mail server is given that address as the sender too, not your usual one. If the server refuses the address, nothing is sent.
+
+Apple documents Hide My Email only for its own apps, so whether its server takes such an address from here, and what it shows the recipient, has to be seen once: send one to another address of yours and read its full headers before relying on it. The text, files and anything quoted go out as they are.
 
 ## Limits
 

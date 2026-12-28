@@ -59,7 +59,7 @@ export interface Env {
 const SCOPE = "mail:read";
 const ORGANIZE = "mail:organize";
 const SEND = "mail:send";
-const VERSION = "2.1.6";
+const VERSION = "2.2.0";
 useProvider((moduleEnv as unknown as Env).PROVIDER);
 const { id: ID, title: TITLE } = provider;
 const { HOME, ICON_32, ICON_96 } = ICONS_FOR[ID];
@@ -139,6 +139,14 @@ const PEOPLE = z.array(z.string().max(320)).max(50);
 
 /** What a new message, a reply or a forward is made of. */
 const COMPOSE = {
+  from: z
+    .string()
+    .min(1)
+    .max(320)
+    .optional()
+    .describe(
+      `Another address of the owner's to send from${provider.id === "icloud" ? ", such as a Hide My Email address they have made" : ""}. Only the address is shown, never a name. The mail service must accept it, or nothing is sent. Left out, mail goes from the owner's usual address (a new version of a draft keeps the draft's), so give it again on every reply that should stay hidden. The body, files and quoted text go as they are: check them for the owner's name and address.`,
+    ),
   cc: PEOPLE.optional(),
   bcc: PEOPLE.optional(),
   body: z.string().max(200_000).optional().describe("The message as plain text, without Markdown. The original is quoted under a reply or forward by itself."),
@@ -574,7 +582,7 @@ function createServer(env: Env, scopes: string[]) {
       {
         title: "Send an email",
         description:
-          `Sends an email from the owner's ${ID === "yahoo" ? "Yahoo" : "iCloud"} address straight away: a new message, a reply (reply_to) or a forward (forward). It cannot be taken back, so send only what the owner has agreed to. Always name the recipients in \`to\`, for a reply as well: use the original's reply_to, or else its from. A copy is saved in Sent. If the result says it may have been sent, ${provider.mayFileSent ? "check Sent and ask the recipient" : "no copy was saved, so ask the recipient"} before trying again.`,
+          `Sends an email from the owner's ${ID === "yahoo" ? "Yahoo" : "iCloud"} address, or the one given as from, straight away: a new message, a reply (reply_to) or a forward (forward). It cannot be taken back, so send only what the owner has agreed to. Always name the recipients in \`to\`, for a reply as well: use the original's reply_to, or else its from. A copy is saved in Sent. If the result says it may have been sent, ${provider.mayFileSent ? "check Sent and ask the recipient" : "no copy was saved, so ask the recipient"} before trying again.`,
         inputSchema: z.object({
           to: PEOPLE.min(1).describe('Addresses, each "name@example.com" or "Name <name@example.com>".'),
           subject: z.string().max(900).optional().describe("Needed for a new message. Left out of a reply or forward, it follows the original."),
@@ -598,9 +606,10 @@ function createServer(env: Env, scopes: string[]) {
       {
         title: "Send a draft",
         description:
-          "Sends a draft from the Drafts folder exactly as it stands, straight away. It cannot be taken back. Read the draft first and give its recipients and subject: they are what the owner sees when asked to approve, and the draft is only sent if they still match.",
+          "Sends a draft from the Drafts folder exactly as it stands, straight away. One from another address than the usual goes without the sender's name and any Reply-To. It cannot be taken back. Read the draft first and give its recipients and subject, and its sender if that is not the owner's usual address: they are what the owner sees when asked to approve, and the draft is only sent if they still match.",
         inputSchema: z.object({
           uid: UID.describe("The draft's uid in the Drafts folder."),
+          from: z.string().min(1).max(320).optional().describe("The draft's From, needed when it is not the owner's usual address."),
           to: PEOPLE.describe("Everyone in the draft's To."),
           cc: PEOPLE.default([]).describe("Everyone in the draft's Cc."),
           bcc: PEOPLE.default([]).describe("Everyone in the draft's Bcc."),

@@ -549,7 +549,7 @@ export class MailSession {
         const date = (email.date && safeIso(email.date)) || internalDate(m.get("INTERNALDATE"));
         const id = idsIn(email.messageId)[0] ?? null;
         // A draft of ours in Trash: under the id it is sent with, it meets its copy in Sent.
-        const ours = mine && box.special_use === "Trash" && !!id?.startsWith(DRAFT_ID);
+        const ours = box.special_use === "Trash" && !!id?.startsWith(DRAFT_ID);
         out.push({
           mailbox: box.name,
           role: box.special_use ?? "",
