@@ -1,6 +1,6 @@
 // Drafting and sending: turns what Claude asks for into one message, and puts it where it belongs.
-import type { Email } from "postal-mime";
-import { type OutFile, type Outgoing, buildMessage, escapeHtml, innerHtml, parseAddress, plainId, rewriteHeader, textToHtml, uniqueAddresses } from "./compose";
+import { type Email, addressParser } from "postal-mime";
+import { type OutFile, type Outgoing, buildMessage, escapeHtml, headerValues, innerHtml, parseAddress, plainId, rewriteHeader, textToHtml, uniqueAddresses } from "./compose";
 import { type MailConfig, type MailSession, addresses, refsOf, withMail } from "./mail";
 import { DRAFT_ID, provider } from "./provider";
 import { type SmtpConfig, sendMail } from "./smtp";
@@ -35,6 +35,9 @@ export interface SendConfig {
 }
 
 type Original = NonNullable<Awaited<ReturnType<MailSession["original"]>>>;
+
+/** All that is kept of the header of a draft from another address: mail apps note the usual one in fields of their own. */
+const PLAIN_FIELDS = ["To", "Cc", "Bcc", "Subject", "In-Reply-To", "References", "MIME-Version", "Content-*"];
 
 const MAX_QUOTED_CHARS = 100_000;
 
@@ -249,18 +252,23 @@ export async function sendDraft(cfg: SendConfig, uid: number, expected: { from?:
   const everyone = [...new Set([...lists.to, ...lists.cc, ...lists.bcc])].map((a) => parseAddress(a).address);
   if (!everyone.length) throw new Error("Not sent: the draft has no recipients.");
 
-  const draftFrom = addresses(email.from ? [email.from] : [])[0];
+  const senders = new Set(addresses(headerValues(draft.raw, "From").flatMap((v) => addressParser(v))));
+  if (senders.size > 1) throw new Error(`Not sent: the draft has more than one sender (${[...senders].join(", ")}).`);
+  const [draftFrom] = senders;
   const own = parseAddress(senderOf(cfg, draftFrom)).address;
   const other = own !== parseAddress(cfg.from).address;
   if ((other || expected.from) && parseAddress(expected.from ?? cfg.from).address.toLowerCase() !== own.toLowerCase()) {
     throw new Error(`Not sent: the draft is from ${own}, which is not what was given. Read the draft again and confirm by giving that address as from.`);
   }
   const newFrom = other || !draftFrom;
-  const messageId = idsIn(email.messageId).filter(plainId)[0]?.replace(DRAFT_ID, "<") ?? `<${crypto.randomUUID()}@${own.split("@")[1]}>`;
+  const domain = own.split("@")[1].toLowerCase();
+  // An id on another domain would name the usual one.
+  const messageId = idsIn(email.messageId).filter((id) => plainId(id) && (!other || id.toLowerCase().endsWith(`@${domain}>`)))[0]?.replace(DRAFT_ID, "<") ?? `<${crypto.randomUUID()}@${domain}>`;
   const raw = rewriteHeader(
     draft.raw,
-    ["Date", "Message-ID", "X-Apple-*", "X-Uniform-Type-Identifier", "X-Universally-Unique-Identifier", ...(newFrom ? ["From"] : []), ...(other ? ["Sender", "Reply-To"] : [])],
+    ["Date", "Message-ID", "X-Apple-*", "X-Uniform-Type-Identifier", "X-Universally-Unique-Identifier", ...(newFrom ? ["From"] : [])],
     [`Date: ${new Date().toUTCString().replace("GMT", "+0000")}`, `Message-ID: ${messageId}`, ...(newFrom ? [`From: ${own}`] : [])],
+    other ? PLAIN_FIELDS : undefined,
   );
   await sendMail(cfg.smtp, own, everyone, rewriteHeader(raw, ["Bcc"]));
   const after = await afterSending(cfg, raw, messageId, async (s) => {

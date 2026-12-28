@@ -189,14 +189,18 @@ function splitHeader(raw: Uint8Array): { fields: string[]; body: Uint8Array } {
   return { fields: head.split(/\r\n(?![ \t])/), body: raw.subarray(bodyAt) };
 }
 
-/** Drops header fields by name (a trailing * matches a prefix) and adds new ones on top. */
-export function rewriteHeader(raw: Uint8Array, drop: string[], add: string[] = []): Uint8Array {
+/** The values of a header field, one for each time it appears. */
+export const headerValues = (raw: Uint8Array, name: string): string[] =>
+  splitHeader(raw).fields.filter((f) => f.split(":")[0].trim().toLowerCase() === name.toLowerCase()).map((f) => f.slice(f.indexOf(":") + 1).trim());
+
+/** Drops header fields by name (a trailing * matches a prefix), or all but those in `only`, and adds new ones on top. */
+export function rewriteHeader(raw: Uint8Array, drop: string[], add: string[] = [], only?: string[]): Uint8Array {
   const { fields, body } = splitHeader(raw);
-  const gone = (f: string) => {
+  const named = (f: string, list: string[]) => {
     const name = f.split(":")[0].trim().toLowerCase();
-    return drop.some((d) => (d.endsWith("*") ? name.startsWith(d.slice(0, -1).toLowerCase()) : name === d.toLowerCase()));
+    return list.some((d) => (d.endsWith("*") ? name.startsWith(d.slice(0, -1).toLowerCase()) : name === d.toLowerCase()));
   };
-  const head = [...add, ...fields.filter((f) => !gone(f))].join(CRLF) + CRLF + CRLF;
+  const head = [...add, ...fields.filter((f) => !named(f, drop) && (!only || named(f, only)))].join(CRLF) + CRLF + CRLF;
   return concat([Uint8Array.from(head, (c) => c.charCodeAt(0) & 0xff), body]);
 }
 

@@ -285,7 +285,7 @@ const listener = (deep) => (sock) => {
     if (verb === "XVALIDITY") { validity++; return ok(); }
     if (verb === "XBUSY") { busy = [Number(more[0]), Number(more[1])]; return ok(); }
     if (verb === "XSTAR") { mail[str(more[0])].find((m) => m.uid === Number(more[1])).flags += " \\Flagged"; return ok(); }
-    if (verb === "XDRAFT") { mail[YAHOO ? "Draft" : "Drafts"].push({ uid: 900, flags: "\\Draft", date: "20-Dec-2026 12:00:00 +0800", raw: `From: ${more[1] ? str(more[1]) : USER}\r\nReply-To: ${USER}\r\nTo: ann@friend.example\r\nSubject: ${more[2] ? str(more[2]) : "Odd id"}\r\nMessage-ID: ${str(more[0])}\r\n\r\nx\r\n` }); return ok(); }
+    if (verb === "XDRAFT") { mail[YAHOO ? "Draft" : "Drafts"].push({ uid: 900, flags: "\\Draft", date: "20-Dec-2026 12:00:00 +0800", raw: `From: ${more[1] ? str(more[1]) : USER}\r\nReply-To: ${USER}\r\nFCC: imap://${USER}/Sent\r\nDisposition-Notification-To: Test Owner <${USER}>\r\nTo: ann@friend.example\r\nSubject: ${more[2] ? str(more[2]) : "Odd id"}\r\nMessage-ID: ${str(more[0])}\r\n\r\nx\r\n` }); return ok(); }
     if (verb === "XCAPS") { caps = more.join(" "); return ok(); }
 
     if (verb === "LOGIN") {

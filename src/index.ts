@@ -141,10 +141,11 @@ const PEOPLE = z.array(z.string().max(320)).max(50);
 const COMPOSE = {
   from: z
     .string()
+    .min(1)
     .max(320)
     .optional()
     .describe(
-      `Another address of the owner's to send from${provider.id === "icloud" ? ", such as a Hide My Email address they have made" : ""}. Only the address is shown, never a name. The mail service must accept it, or nothing is sent. Left out, mail goes from the owner's usual address, so give it again on every reply that should stay hidden. The body, files and quoted text go as they are: check them for the owner's name and address.`,
+      `Another address of the owner's to send from${provider.id === "icloud" ? ", such as a Hide My Email address they have made" : ""}. Only the address is shown, never a name. The mail service must accept it, or nothing is sent. Left out, mail goes from the owner's usual address (a new version of a draft keeps the draft's), so give it again on every reply that should stay hidden. The body, files and quoted text go as they are: check them for the owner's name and address.`,
     ),
   cc: PEOPLE.optional(),
   bcc: PEOPLE.optional(),
@@ -605,10 +606,10 @@ function createServer(env: Env, scopes: string[]) {
       {
         title: "Send a draft",
         description:
-          "Sends a draft from the Drafts folder exactly as it stands, straight away. It cannot be taken back. Read the draft first and give its recipients and subject, and its sender if that is not the owner's usual address: they are what the owner sees when asked to approve, and the draft is only sent if they still match.",
+          "Sends a draft from the Drafts folder exactly as it stands, straight away. One from another address than the usual goes without the sender's name and any Reply-To. It cannot be taken back. Read the draft first and give its recipients and subject, and its sender if that is not the owner's usual address: they are what the owner sees when asked to approve, and the draft is only sent if they still match.",
         inputSchema: z.object({
           uid: UID.describe("The draft's uid in the Drafts folder."),
-          from: z.string().max(320).optional().describe("The draft's From, needed when it is not the owner's usual address."),
+          from: z.string().min(1).max(320).optional().describe("The draft's From, needed when it is not the owner's usual address."),
           to: PEOPLE.describe("Everyone in the draft's To."),
           cc: PEOPLE.default([]).describe("Everyone in the draft's Cc."),
           bcc: PEOPLE.default([]).describe("Everyone in the draft's Bcc."),
