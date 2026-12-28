@@ -381,6 +381,31 @@ conv = (await convs({ waiting_on: "any" })).find((c) => c.subject === "Odd id");
 // Yahoo keeps no mark on a draft another app wrote.
 if (!YAHOO) check("and it counts once, though its copy in Trash has the odd id", conv?.message_count === 1 && conv.waiting_on === "them", JSON.stringify(conv));
 
+// Sending from another address
+const HIDDEN = "dusk_kiwi.0x@icloud.example";
+const real = /test@example\.com|example\.com/;
+sentNow = parsed(await call("send_message", { from: `Test Owner <${HIDDEN}>`, to: ["ann@friend.example"], subject: "Hidden", body: "Hello" }));
+last = outbox().at(-1);
+check("mail from another address shows the usual one nowhere", sentNow.from === HIDDEN && last.from === HIDDEN && last.raw.startsWith(`From: ${HIDDEN}\r\n`) && !real.test(last.raw) && !last.raw.includes("Test Owner"), last.raw);
+out = parsed(await call("save_draft", { from: HIDDEN, to: ["ann@friend.example"], subject: "Hidden draft", body: "One" }));
+out = parsed(await call("save_draft", { to: ["ann@friend.example"], subject: "Hidden draft", body: "Two", replaces_uid: out.uid }));
+check("a new version of a draft keeps its sender", out.from === HIDDEN, JSON.stringify(out));
+let before = outbox().length;
+bad = await call("send_draft", { uid: out.uid, to: ["ann@friend.example"], subject: "Hidden draft" });
+check("a draft from another address needs it confirmed", bad.isError && bad.content[0].text.includes(HIDDEN) && outbox().length === before, bad.content[0].text);
+parsed(await call("send_draft", { uid: out.uid, from: HIDDEN, to: ["ann@friend.example"], subject: "Hidden draft" }));
+last = outbox().at(-1);
+check("and then goes out from it alone", last.from === HIDDEN && !real.test(last.raw), last.raw);
+await control(`XDRAFT <plain@x.example> "Test Owner <${HIDDEN}>" "From Mail"`);
+parsed(await call("send_draft", { uid: 900, from: HIDDEN, to: ["ann@friend.example"], subject: "From Mail" }));
+last = outbox().at(-1);
+check("so does one another app wrote, less its name and Reply-To", last.from === HIDDEN && last.raw.includes(`From: ${HIDDEN}\r\n`) && !real.test(last.raw) && !last.raw.includes("Test Owner"), last.raw);
+out = parsed(await call("save_draft", { to: ["ann@friend.example"], subject: "Plain", body: "x" }));
+before = outbox().length;
+bad = await call("send_draft", { uid: out.uid, from: HIDDEN, to: ["ann@friend.example"], subject: "Plain" });
+check("a draft from the usual address is not sent as a hidden one", bad.isError && outbox().length === before, bad.content[0].text);
+await call("trash_messages", { mailbox: "drafts", uids: [out.uid] });
+
 let count = outbox().length;
 bad = await call("send_message", { to: ["ok@friend.example", "reject@friend.example"], subject: "x", body: "x" });
 check("one refused address stops the whole message", bad.isError && /Not sent.*reject@friend\.example/.test(bad.content[0].text) && outbox().length === count, bad.content[0].text);
